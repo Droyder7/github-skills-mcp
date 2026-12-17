@@ -1,0 +1,3 @@
+{$SKILLS_MCP_PUBLIC_ORIGIN} {
+	reverse_proxy mcp:3333
+}

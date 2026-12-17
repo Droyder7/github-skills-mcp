@@ -8,7 +8,8 @@
   "scripts": {
     "start": "node src/cli.mjs",
     "test": "node --test test/*.test.mjs",
-    "smoke:live": "node test/live-stdio.mjs"
+    "smoke:live": "node test/live.mjs",
+    "smoke:hosted": "node test/live.mjs --hosted"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

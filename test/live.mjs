@@ -4,11 +4,24 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+function hostedTransport() {
+  const url = new URL(process.env.SKILLS_MCP_PUBLIC_ORIGIN);
+  const token = process.env.SKILLS_MCP_HTTP_TOKEN;
+  assert.equal(url.protocol, "https:");
+  assert.ok(url.origin === process.env.SKILLS_MCP_PUBLIC_ORIGIN && token, "Set the HTTPS origin and MCP token");
+  url.pathname = "/mcp";
+  return new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
+  });
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = [resolve(root, "src/cli.mjs"), "--config", resolve(process.argv[2] ?? resolve(root, "skills.example.json"))];
 const client = new Client({ name: "live-skills-smoke", version: "1.0.0" });
-const transport = new StdioClientTransport({
+const mode = process.argv[2] === "--hosted" ? "hosted" : "stdio";
+const transport = mode === "hosted" ? hostedTransport() : new StdioClientTransport({
   command: process.execPath,
   args,
   cwd: root,
@@ -48,9 +61,9 @@ try {
     const read = payload(await client.callTool({ name: "read_skill_asset", arguments: { id: hit.id, path: target.path, commit: hit.source.commit } }));
     assert.ok(read.text?.length);
     assert.equal(read.source.commit, hit.source.commit);
-    console.log("Live GitHub + MCP stdio: searched, read instructions, and fetched one text asset from the same commit.");
+    console.log(`Live GitHub + MCP ${mode}: searched, read instructions, and fetched one text asset from the same commit.`);
   } else {
-    console.log("Live GitHub + MCP stdio: searched and read instructions from one pinned commit (no text assets in chosen skill).");
+    console.log(`Live GitHub + MCP ${mode}: searched and read instructions from one pinned commit (no text assets in chosen skill).`);
   }
 } finally {
   await transport.close();

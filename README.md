@@ -1,6 +1,6 @@
 # GitHub Skills MCP
 
-A read-only Model Context Protocol server that exposes Agent Skills stored in repositories you explicitly configure on GitHub, or from the public stars of a GitHub user you opt into. Start it locally with stdio. The server treats repository content as data: it does not clone or execute skills and does not follow instructions inside them.
+A read-only Model Context Protocol server that exposes Agent Skills stored in repositories you explicitly configure on GitHub, or from the public stars of a GitHub user you opt into. Run it locally over stdio or [host it over HTTPS](#hosted-remote-access). The server treats repository content as data: it does not clone or execute skills and does not follow instructions inside them.
 
 ## Quick start
 
@@ -29,7 +29,7 @@ For real use, launch `node src/cli.mjs --config <file>` from an MCP client rathe
 }
 ```
 
-## Optional HTTP transport
+## Local HTTP transport
 
 For an MCP client on the same machine, set a separate random `SKILLS_MCP_HTTP_TOKEN` of at least 32 characters in the server environment, then run:
 
@@ -37,7 +37,49 @@ For an MCP client on the same machine, set a separate random `SKILLS_MCP_HTTP_TO
 npm start -- --config skills.local.json --http --port 3333
 ```
 
-Use `http://127.0.0.1:3333/mcp` and set the client's `Authorization: Bearer <value>` to that same local token. This is stateless, loopback-only Streamable HTTP with Host and Origin checks. It is not a remote hosting or multi-user authentication setup. Do not reuse the GitHub token here.
+Use `http://127.0.0.1:3333/mcp` and set the client's `Authorization: Bearer <value>` to that same local token. This stateless Streamable HTTP mode always binds to loopback, even when hosted environment variables are set. Use a different token from your GitHub credential.
+
+## Hosted remote access
+
+Use this setup for trusted clients that support **Streamable HTTP with a custom Authorization header**. Everyone with the shared token can read the entire configured catalog, including any private skills. There is no OAuth login or per-user access control.
+
+### Deploy with Docker Compose
+
+Point a DNS name at a host with Docker Compose and allow inbound TCP ports 80 and 443. The included [Caddy configuration](Caddyfile) handles [automatic HTTPS](https://caddyserver.com/docs/automatic-https). Only Caddy publishes ports. Keep the Compose network private and do not publish the Node port.
+
+From a fresh checkout on that host, replace `skills.example.com` below with your domain. Use a lowercase HTTPS origin without a path or trailing slash.
+
+```sh
+cp skills.example.json skills.local.json
+# Review skills.local.json before starting. The example uses only public sources.
+(
+  umask 077
+  set -C
+  printf 'SKILLS_MCP_PUBLIC_ORIGIN=https://skills.example.com\nSKILLS_MCP_HTTP_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
+)
+docker compose up --build -d
+docker compose logs --tail=30 mcp proxy
+```
+
+Wait for `Catalog ready.` in the MCP logs. The container runs as the Node user, mounts `skills.local.json` read-only, and refreshes hourly. Keep the config readable by that user. The image excludes the local config and `.env`. For private sources, add a minimally scoped, read-only `SKILLS_MCP_GITHUB_TOKEN` to `.env`. Compose passes it to the MCP service as `GITHUB_TOKEN`. Keep both secrets out of Git and share only the MCP token with clients.
+
+After changing the config or rotating the token, run `docker compose up -d --force-recreate mcp` and update clients if needed. Use `docker compose down` to stop the stack while preserving Caddy's certificate volumes.
+
+### Connect and verify
+
+Set the client URL to `https://skills.example.com/mcp` and send `Authorization: Bearer <SKILLS_MCP_HTTP_TOKEN>` on every request. Store the value in the client's secret store. The endpoint accepts POST requests and rejects a supplied Origin that differs from the configured HTTPS origin. Cross-origin browser clients are unsupported.
+
+With Node.js 22+ and the project dependencies installed, run the following from the checkout with the generated `.env` file. It verifies TLS and exercises discovery, instruction reads and an asset read when available.
+
+```sh
+node --env-file=.env test/live.mjs --hosted
+```
+
+From a separate machine with the origin and MCP token set in its environment, use `npm run smoke:hosted`. For a custom catalog, set `SKILLS_MCP_SMOKE_QUERY` to a matching search term. The default is `skill-creator`.
+
+### Use an existing HTTPS proxy
+
+Run `node src/cli.mjs --config skills.local.json --hosted` with `SKILLS_MCP_PUBLIC_ORIGIN` and `SKILLS_MCP_HTTP_TOKEN` set. The listener uses plain HTTP on `0.0.0.0`, with port precedence `--port`, then `PORT`, then `3333`. Only the trusted proxy should have network access to this port. Preserve the public Host, Origin and Authorization headers, and [overwrite X-Forwarded-Proto](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults) based on the actual connection. The server requires `https` in that header, which a direct caller could forge if the backend were publicly reachable. Forward `/mcp` without rewriting the path.
 
 ## Manage the catalog
 

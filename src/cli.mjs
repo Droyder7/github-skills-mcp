@@ -13,7 +13,10 @@ const USAGE = `Usage:
   node src/cli.mjs --config sources.json [--refresh-seconds N]
   node src/cli.mjs --config sources.json --check
   node src/cli.mjs --config sources.json --http [--port 3333] [--refresh-seconds N]
-stdio is the default. --http requires SKILLS_MCP_HTTP_TOKEN (32+ characters) and binds only to 127.0.0.1.
+  node src/cli.mjs --config sources.json --hosted [--port 3333] [--refresh-seconds N]
+stdio is the default. Both HTTP modes require SKILLS_MCP_HTTP_TOKEN (32+ characters).
+--http binds only to 127.0.0.1. --hosted binds 0.0.0.0 behind a private HTTPS proxy
+and requires SKILLS_MCP_PUBLIC_ORIGIN (e.g. https://skills.example.com). Never expose the backend port.
 Set GITHUB_TOKEN only if needed for configured sources. --refresh-seconds defaults to 0 (manual); SIGHUP refreshes without reloading the config.`;
 class LocalError extends Error {}
 const log = message => process.stderr.write('[github-skills-mcp] ' + message + '\n');
@@ -39,7 +42,7 @@ async function configFrom(path) {
   } finally { await fh.close(); }
 }
 function jsonError(res, status, message, code = -32000) {
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...(status === 405 ? { Allow: 'POST' } : {}), ...(status === 401 ? { 'WWW-Authenticate': 'Bearer realm="local-skills"' } : {}) });
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...(status === 405 ? { Allow: 'POST' } : {}), ...(status === 401 ? { 'WWW-Authenticate': 'Bearer realm="github-skills"' } : {}) });
   res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code, message } }));
 }
 function readBody(req) {
@@ -59,12 +62,24 @@ function readBody(req) {
   });
 }
 const digest = s => createHash('sha256').update(s).digest();
-async function listen(catalog, port, token) {
-  const allowedHost = '127.0.0.1:' + port;
+function publicOrigin(value) {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  if (!url || url.protocol !== 'https:' || url.origin !== value ||
+      !/^[a-z0-9.-]+$/.test(url.hostname) || url.port === '0') {
+    throw new LocalError('Set SKILLS_MCP_PUBLIC_ORIGIN to one HTTPS origin such as https://skills.example.com (no path or trailing slash).');
+  }
+  return url;
+}
+async function listen(catalog, port, token, hostedOrigin) {
+  const bind = hostedOrigin ? '0.0.0.0' : '127.0.0.1';
+  const host = hostedOrigin?.host ?? '127.0.0.1:' + port;
+  const origin = hostedOrigin?.origin ?? 'http://' + host;
   const expected = digest('Bearer ' + token);
   const srv = httpServer({ maxHeaderSize: 16 * 1024, requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.headers.host !== allowedHost || (req.headers.origin !== undefined && req.headers.origin !== 'http://' + allowedHost)) return jsonError(res, 403, 'Host or origin is not allowed.');
+    // Only a trusted TLS terminator on the private network may reach the hosted listener.
+    if (hostedOrigin && req.headers['x-forwarded-proto'] !== 'https') return jsonError(res, 403, 'HTTPS required.');
+    if (req.headers.host !== host || (req.headers.origin !== undefined && req.headers.origin !== origin)) return jsonError(res, 403, 'Host or origin is not allowed.');
     if (req.url !== '/mcp') return jsonError(res, 404, 'Not found.');
     if (!timingSafeEqual(expected, digest(req.headers.authorization || ''))) return jsonError(res, 401, 'Authentication required.');
     if (req.method !== 'POST') return jsonError(res, 405, 'This stateless MCP endpoint accepts POST only.');
@@ -80,8 +95,8 @@ async function listen(catalog, port, token) {
     catch { if (!res.headersSent && !res.destroyed) jsonError(res, 500, 'MCP request failed.', -32603); }
   });
   srv.maxConnections = 64;
-  await new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(port, '127.0.0.1', resolve); });
-  log('Streamable HTTP listening at http://' + allowedHost + '/mcp (local bearer authentication required).');
+  await new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(port, bind, resolve); });
+  log('Streamable HTTP listening on ' + bind + ':' + port + ' for ' + origin + '/mcp (bearer authentication required).');
   return async () => { srv.closeAllConnections(); await new Promise(resolve => srv.close(resolve)); };
 }
 function refreshFailure(error) {
@@ -95,20 +110,23 @@ async function main() {
   let flags;
   try {
     flags = parseArgs({ strict: true, allowPositionals: false, options: {
-      config: { type: 'string' }, http: { type: 'boolean' }, port: { type: 'string' },
+      config: { type: 'string' }, http: { type: 'boolean' }, hosted: { type: 'boolean' }, port: { type: 'string' },
       'refresh-seconds': { type: 'string' }, check: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
     } }).values;
   } catch { throw new LocalError('Unknown option or missing option value. Use --help.'); }
   if (flags.help) { process.stdout.write(USAGE + '\n'); return; }
   if (!flags.config) throw new LocalError('Missing --config. Use --help.');
-  if (flags.port !== undefined && !flags.http) throw new LocalError('--port requires --http.');
-  if (flags.check && flags.http) throw new LocalError('--check cannot be combined with --http.');
-  const port = number(flags.port ?? '3333', 1, 65535, '--port');
+  const http = flags.http || flags.hosted;
+  if (flags.http && flags.hosted) throw new LocalError('Choose either --http or --hosted.');
+  if (flags.port !== undefined && !http) throw new LocalError('--port requires --http or --hosted.');
+  if (flags.check && http) throw new LocalError('--check cannot be combined with --http or --hosted.');
+  const hostedOrigin = flags.hosted ? publicOrigin(process.env.SKILLS_MCP_PUBLIC_ORIGIN) : undefined;
+  const port = number(flags.port ?? (flags.hosted ? process.env.PORT : undefined) ?? '3333', 1, 65535, '--port');
   const interval = number(flags['refresh-seconds'] ?? '0', 0, 86400, '--refresh-seconds');
   if (interval && interval < 60) throw new LocalError('Use at least 60 seconds between refreshes (0 disables).');
   const token = process.env.SKILLS_MCP_HTTP_TOKEN || '';
-  if (flags.http && (token.length < 32 || token.length > 1024 || !/^[\x21-\x7e]+$/.test(token))) throw new LocalError('--http needs a separate random SKILLS_MCP_HTTP_TOKEN of 32–1024 printable non-space ASCII characters.');
-  if (flags.http && process.env.GITHUB_TOKEN && token === process.env.GITHUB_TOKEN) throw new LocalError('Use a separate MCP bearer token, never a GitHub credential.');
+  if (http && (token.length < 32 || token.length > 1024 || !/^[\x21-\x7e]+$/.test(token))) throw new LocalError('HTTP needs a separate random SKILLS_MCP_HTTP_TOKEN of 32–1024 printable non-space ASCII characters.');
+  if (http && process.env.GITHUB_TOKEN && token === process.env.GITHUB_TOKEN) throw new LocalError('Use a separate MCP bearer token, never a GitHub credential.');
   const config = await configFrom(flags.config);
   let catalog;
   try { catalog = new Catalog(config); } catch { throw new LocalError('Invalid catalog configuration. Check the example source schema.'); }
@@ -138,7 +156,7 @@ async function main() {
   const initial = refresh();
   const timer = interval ? setInterval(refresh, interval * 1000).unref() : null;
   let close;
-  if (flags.http) close = await listen(guarded, port, token);
+  if (http) close = await listen(guarded, port, token, hostedOrigin);
   else {
     const server = createServer(guarded);
     await server.connect(new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: maxBody }));
@@ -148,7 +166,7 @@ async function main() {
   const stop = async () => { if (stopping) return; stopping = true; if (timer) clearInterval(timer); try { await close(); } finally { process.exit(0); } };
   process.on('SIGHUP', refresh);
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
-  if (!flags.http) process.stdin.once('end', stop);
+  if (!http) process.stdin.once('end', stop);
   await initial;
 }
 main().catch(err => { log(err instanceof LocalError ? err.message : 'Startup failed; verify local port availability, readable config and dependencies.'); process.exitCode = 1; });

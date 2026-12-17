@@ -1,0 +1,33 @@
+services:
+  mcp:
+    build: .
+    restart: unless-stopped
+    environment:
+      SKILLS_MCP_PUBLIC_ORIGIN: ${SKILLS_MCP_PUBLIC_ORIGIN:?Set the public HTTPS origin}
+      SKILLS_MCP_HTTP_TOKEN: ${SKILLS_MCP_HTTP_TOKEN:?Set a random bearer token}
+      GITHUB_TOKEN: ${SKILLS_MCP_GITHUB_TOKEN:-}
+    volumes:
+      - type: bind
+        source: ./skills.local.json
+        target: /config/skills.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # Only the proxy may publish ports. The backend trusts its HTTPS header.
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [mcp]
+    environment:
+      SKILLS_MCP_PUBLIC_ORIGIN: ${SKILLS_MCP_PUBLIC_ORIGIN:?Set the public HTTPS origin}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
