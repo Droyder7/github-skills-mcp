@@ -203,6 +203,20 @@ export class SnapshotStore {
     return snapshots;
   }
 
+  // Evict individual revoked sources without waiting for an entire replacement set.
+  async remove(id) {
+    if (!isSlug(id)) throw new Error('Invalid snapshot id.');
+    return this.#enqueue(async () => {
+      try {
+        const stat = await lstat(this.#directory);
+        if (!stat.isDirectory()) throw new Error('Cache directory must be a real directory.');
+        await unlink(join(this.#directory, `snapshot-${id}.json`));
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+    });
+  }
+
   async save(snapshots) {
     if (!Array.isArray(snapshots)) {
       throw new Error('Snapshots must be an array.');

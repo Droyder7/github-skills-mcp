@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Catalog } from '../src/catalog.mjs';
+import { SnapshotStore } from '../src/cache.mjs';
 import { collection } from './scale-fixture.mjs';
 
 const failure = status => () => Response.json({ message:'upstream detail' }, { status });
@@ -25,7 +26,7 @@ test('256 repositories, no redundant tree reads, one failure does not block heal
   assert.equal((await catalog.refresh()).unchanged,256);
   assert.equal(calls.length,256);
   failures.set(sources[0].repo,failure(503));
-  failures.set(sources[1].repo,failure(403));
+  failures.set(sources[1].repo,failure(404));
   revisions.set(sources[255].repo,2);
   const refresh=catalog.refresh();
   assert.equal(refresh,catalog.refresh());
@@ -77,7 +78,12 @@ test('disk warm start works before refresh, validates identity and policy, and e
   assert.throws(()=>warm.get('demo-0/guide-1'));
   assert.throws(()=>warm.get('demo-1/guide-0'));
   assert.equal(calls.length,0);
-  assert.equal(await new Catalog({...config,disabledSkills:[]},options).restore(),undefined);
+  const enabled=new Catalog({...config,disabledSkills:[]},options);
+  assert.equal((await enabled.restore()).skills,2);
+  assert.equal(enabled.get('demo-0/guide-1').name,'guide-1');
+  assert.equal(calls.length,0);
+  assert.equal(await readFile(path,'utf8'),text);
+  assert.equal(await new Catalog({...config,sources:sources.slice(0,1)},options).restore(),undefined);
   assert.equal(await new Catalog(config,{...options,token:'changed'}).restore(),undefined);
   const refresh=await warm.refresh();
   assert.equal(refresh.unchanged,1);
@@ -106,18 +112,91 @@ test('disk failures are reported without losing the available catalog', async t 
   assert.equal(await readFile(file,'utf8'),'do not overwrite');
 });
 
-test('a bad credential never falls back to anonymous reads or a revoked warm snapshot',async t => {
-  const {sources,fetchImpl,failures,calls}=collection(1);
+test('a failed refresh preserves the live catalog and disk without retrying anonymously',async t => {
+  const {sources,fetchImpl,failures,calls}=collection(2);
   const config={sources,cache:{directory:await cacheDir(t)}};
   const options={fetchImpl,token:'fixture'};
   const c=new Catalog(config,options);
   await c.refresh();
+  const before=c.search(), {nextCursor}=c.search({limit:1});
+  const save=t.mock.method(SnapshotStore.prototype,'save');
+  const remove=t.mock.method(SnapshotStore.prototype,'remove');
   failures.set(sources[0].repo,failure(401));
+  failures.set(sources[1].repo,failure(404));
   calls.length=0;
-  await assert.rejects(c.refresh(), err=>err.summary.status==='failed' && err.summary.errors[0].reason==='http_401');
-  assert.equal(calls.length,1);
-  assert.equal(c.search().items.length,0);
-  assert.equal(await new Catalog(config,options).restore(),undefined);
+  await assert.rejects(c.refresh(), ({summary})=>{
+    assert.equal(summary.status,'failed');
+    assert.equal(summary.skills,2);
+    assert.equal(summary.stale,2);
+    assert.deepEqual(summary.errors.map(e=>e.reason),['http_401','http_404']);
+    assert.ok(summary.errors.every(e=>e.servingPreviousSnapshot));
+    return true;
+  });
+  assert.equal(calls.length,2);
+  assert.equal(save.mock.callCount(),0);
+  assert.equal(remove.mock.callCount(),0);
+  assert.deepEqual(c.search(),before);
+  assert.deepEqual(c.search({cursor:nextCursor}).items,[before.items[1]]);
+  const restarted=new Catalog(config,options);
+  assert.equal((await restarted.restore()).skills,2);
+  assert.deepEqual(restarted.search(),before);
+  failures.clear();
+  assert.equal((await c.refresh()).unchanged,2);
+});
+
+test('a partial refresh evicts revoked manual caches before publication and slow cache checks',async t => {
+  const {sources,fetchImpl,failures}=collection(4);
+  const config={sources,cache:{directory:await cacheDir(t)}};
+  const started=Promise.withResolvers(), resume=Promise.withResolvers();
+  let block=false;
+  const options={token:'fixture',fetchImpl:async url=>{
+    if (block && new URL(url).pathname==='/repos/'+sources[3].repo) {
+      started.resolve();
+      await resume.promise;
+    }
+    return fetchImpl(url);
+  }};
+  const c=new Catalog(config,options);
+  assert.equal((await c.refresh()).skills,4);
+  failures.set(sources[0].repo,failure(401));
+  failures.set(sources[1].repo,()=>Response.json({message:'Resource not accessible by integration'},{status:403}));
+  failures.set(sources[2].repo,failure(404));
+  block=true;
+  const refresh=c.refresh();
+  try {
+    await Promise.race([started.promise,refresh]);
+    assert.deepEqual(c.search().items.map(item=>item.id),['demo-3/guide-0']);
+    const restarted=new Catalog(config,options);
+    assert.equal((await restarted.restore()).skills,1);
+    assert.deepEqual(restarted.search(),c.search());
+  } finally { resume.resolve(); }
+  assert.equal((await refresh).failed,3);
+});
+
+test('ambiguous 403s on trees and blobs keep the previous source without blocking healthy updates',async t => {
+  const {sources,fetchImpl,revisions}=collection(2);
+  const config={sources,cache:{directory:await cacheDir(t)}};
+  let blocked;
+  const options={token:'fixture',fetchImpl:url=>blocked && new URL(url).pathname.startsWith(blocked)
+    ? failure(403)() : fetchImpl(url)};
+  const c=new Catalog(config,options);
+  await c.refresh();
+  revisions.set(sources[0].repo,2);
+  for (const stage of ['trees','blobs']) {
+    blocked='/repos/'+sources[0].repo+'/git/'+stage+'/';
+    revisions.set(sources[1].repo,stage==='trees'?2:3);
+    const result=await c.refresh();
+    assert.equal(result.updated,1);
+    assert.equal(result.stale,1);
+    assert.equal(result.errors[0].reason,'http_403');
+    assert.equal(result.errors[0].servingPreviousSnapshot,true);
+    assert.equal(c.get('demo-0/guide-0').description,'example/skills-0-1');
+    const restarted=new Catalog(config,options);
+    await restarted.restore();
+    assert.deepEqual(restarted.search(),c.search());
+  }
+  blocked=undefined;
+  assert.equal((await c.refresh()).updated,1);
 });
 
 test('the 5,000 skill cap is enforced before out-of-budget blob downloads',async () => {

@@ -204,7 +204,8 @@ test('commit and tree reuse skip tree and blob calls, update provenance and inva
 
 test('disabled skills are unavailable through discovery, direct reads and asset reads', async () => {
   const {config, fetchImpl, calls}=fixture();
-  for (const invalid of ['demo/notes', ['bad'], ['*/*'], [null], ['demo/notes/asset']])
+  for (const invalid of ['demo/notes', ['two words'], ['*/*'], [null], ['demo/../notes'],
+    ['demo//notes'], ['team/repo/notes/asset'], ['team/repo/*'], ['demo/']])
     assert.throws(() => new Catalog({...config,disabledSkills:invalid}),/disabledSkills/);
   const c=new Catalog({...config,disabledSkills:['demo/notes','demo/nonexistent']},{fetchImpl,token:''});
   const summary=await c.refresh();

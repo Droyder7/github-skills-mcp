@@ -128,7 +128,8 @@ async function main() {
   if (http && (token.length < 32 || token.length > 1024 || !/^[\x21-\x7e]+$/.test(token))) throw new LocalError('HTTP needs a separate random SKILLS_MCP_HTTP_TOKEN of 32–1024 printable non-space ASCII characters.');
   if (http && process.env.GITHUB_TOKEN && token === process.env.GITHUB_TOKEN) throw new LocalError('Use a separate MCP bearer token, never a GitHub credential.');
   const config = await configFrom(flags.config);
-  if (typeof config?.starred?.user === 'string' && config.starred.user.toLowerCase() === 'me' && !process.env.GITHUB_TOKEN) throw new LocalError('starred.user "me" requires GITHUB_TOKEN.');
+  if (config?.starred && (config.starred.user === undefined || /^me$/i.test(config.starred.user)) && !process.env.GITHUB_TOKEN)
+    throw new LocalError('starred.user "me" requires GITHUB_TOKEN.');
   let catalog;
   try { catalog = new Catalog(config); } catch { throw new LocalError('Invalid catalog configuration. Check the example source schema.'); }
   let ready = false, failed = false, active = null;
@@ -158,7 +159,7 @@ async function main() {
       log('Catalog ready. ' + JSON.stringify(summary));
     }, err => {
       failed = true;
-      if (err.summary) ready = false;
+      if (err.summary) ready = catalog.hasSnapshot;
       log('Refresh failed. ' + (err.summary ? JSON.stringify(err.summary) : refreshFailure(err)));
     }).finally(() => { active = null; });
     return active;

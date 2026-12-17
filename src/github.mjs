@@ -169,10 +169,15 @@ export class GitHubClient {
           const data = await boundedJson(response, ERROR_BODY_LIMIT);
           if (typeof data?.message === "string") message = data.message;
         } catch {}
-        if (/rate limit/i.test(message)) rateLimited = true;
+        if (/rate[ -]?limit|\babuse\b|\bsecondary\s+(?:limit|throttl)|\btoo many requests\b/i.test(message)) rateLimited = true;
         else {
           await cancelBody(response);
-          throw httpError(status);
+          // Some GitHub 403 responses are unlabelled throttles. Do not evict
+          // a previously readable repository on an ambiguous error.
+          const err = httpError(status);
+          if (/resource not accessible by (?:integration|personal access token)|\b(?:access|permission) denied\b|\binsufficient permissions?\b/i.test(message))
+            err.accessDenied = true;
+          throw err;
         }
       }
       if (rateLimited) {

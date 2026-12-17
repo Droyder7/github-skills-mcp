@@ -19,7 +19,7 @@ export function starredSettings(value) {
       Object.keys(value).some(key => !['user', 'maxPages', 'maxRepos', 'exclude'].includes(key))) {
     throw new Error('Expected a starred configuration object.');
   }
-  const { user, maxPages = 5, maxRepos = 50, exclude = [] } = value;
+  const { user = 'me', maxPages = 20, maxRepos = 64, exclude = [] } = value;
   if (typeof user !== 'string' || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(user) ||
       !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20 ||
       !Number.isInteger(maxRepos) || maxRepos < 1 || maxRepos > MAX_SOURCES ||
@@ -46,7 +46,7 @@ export function autoSource(repo, ids) {
   return { id, repo, ref: 'HEAD', roots: [''], auto: true };
 }
 
-export async function starredCandidates(config, explicit, request) {
+export async function starredCandidates(config, explicit, request, privateRepos = new Set()) {
   const seen = new Set(explicit.map(source => source.repo.toLowerCase()));
   const candidates = [];
   let listed = 0, hasNext = false;
@@ -58,17 +58,19 @@ export async function starredCandidates(config, explicit, request) {
     hasNext = result.hasNext;
     listed += result.body.length;
     for (const row of result.body) {
-      if (!repoName(row?.full_name) || row.private !== false ||
+      if (!repoName(row?.full_name)) continue;
+      const key = row.full_name.toLowerCase();
+      if (row.private === true || ['private', 'internal'].includes(row.visibility)) privateRepos.add(key);
+      if (row.private !== false ||
           (row.visibility !== undefined && row.visibility !== 'public') ||
           row.archived !== false || row.fork !== false || row.disabled === true) continue;
-      const key = row.full_name.toLowerCase();
       if (seen.has(key) || config.exclude.has(key) || !advertisesSkills(row)) continue;
       seen.add(key);
       candidates.push(row.full_name);
     }
     if (!hasNext) break;
   }
-  return { candidates, listed, pageLimitReached: hasNext };
+  return { candidates: candidates.filter(repo => !privateRepos.has(repo.toLowerCase())), listed, pageLimitReached: hasNext };
 }
 
 const slug = '[a-z0-9]+(?:-[a-z0-9]+)*';

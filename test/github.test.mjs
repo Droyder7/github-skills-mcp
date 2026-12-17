@@ -86,6 +86,7 @@ test("plain forbidden is an HTTP error, not a global cooldown", async () => {
     (err) => {
       assert.equal(err.status, 403);
       assert.equal("retryAt" in err, false);
+      assert.equal("accessDenied" in err, false);
       assert.doesNotMatch(err.message, /secret-token|secret-body/);
       return true;
     },
@@ -95,6 +96,20 @@ test("plain forbidden is an HTTP error, not a global cooldown", async () => {
     hasNext: false,
   });
   assert.equal(calls, 2);
+});
+
+test("headerless abuse and secondary throttles take precedence over denial wording", async () => {
+  for (const message of ["Access denied by abuse detection mechanism", "Secondary throttling", "Too many requests"]) {
+    let calls = 0;
+    const client = new GitHubClient({ fetchImpl: async () => {
+      calls++;
+      return json({ message }, { status: 403 });
+    } });
+    for (const path of ["/repos/a/b", "/repos/c/d"])
+      await assert.rejects(client.request(path, 1000), err =>
+        err.status === 403 && err.retryAt > Date.now() && !err.accessDenied && !err.message.includes(message));
+    assert.equal(calls, 1);
+  }
 });
 
 test("403 primary rate limit respects x-ratelimit-reset and fails fast during cooldown", async () => {

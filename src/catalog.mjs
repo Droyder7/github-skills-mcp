@@ -52,11 +52,18 @@ function settings(config, starred) {
 }
 
 function disabledSettings(value = []) {
-  if (!Array.isArray(value) || value.length > MAX.skills || !value.every(id => {
-    const parts = typeof id === "string" ? id.split("/") : [];
-    return parts.length === 2 && parts.every(slug);
-  })) error("Expected disabledSkills to contain exact source/skill ids.");
-  return new Set(value);
+  if (!Array.isArray(value) || value.length > MAX.skills)
+    error("Expected disabledSkills to be an array of up to 5000 selectors.");
+  const selectors = new Map();
+  for (const rule of value) {
+    const parts = typeof rule === "string" ? rule.split("/") : [];
+    const name = parts.pop();
+    if (!slug(name) || (parts.length === 1 && !slug(parts[0])) ||
+        (parts.length === 2 && !repoName(parts.join("/"))) || parts.length > 2)
+      error("Expected disabledSkills entries of the form skill, source/skill or owner/repo/skill.");
+    selectors.set(rule.toLowerCase(), rule);
+  }
+  return selectors;
 }
 
 function failure(repo, err, stale) {
@@ -67,7 +74,8 @@ function failure(repo, err, stale) {
 }
 
 function accessDenied(err) {
-  return err.code === "not_public" || (!err.retryAt && [401, 403, 404, 410].includes(err.status));
+  return err.code === "not_public" || (!err.retryAt &&
+    ([401, 404, 410].includes(err.status) || (err.status === 403 && err.accessDenied)));
 }
 
 // The assembled catalog is immutable for readers until all source decisions are complete.
@@ -85,6 +93,8 @@ export class Catalog {
   #snapshots = new Map();
   #emptyCandidates = new Map();
   #records = new Map();
+  #disabledCount = 0;
+  #unmatched;
   #version = "";
   #refreshing;
   #cursorKey = randomBytes(32);
@@ -95,27 +105,42 @@ export class Catalog {
     this.#starred = starredSettings(config?.starred);
     this.#sources = settings(config, this.#starred);
     this.#disabled = disabledSettings(config.disabledSkills);
+    this.#unmatched = this.#disabled;
     if (this.#starred?.user === "me" && !token) error("starred.user me requires GITHUB_TOKEN.");
     this.#authenticated = Boolean(token);
     this.#github = new GitHubClient({ fetchImpl, token, concurrency: MAX.concurrency });
     this.#index = new RepositoryIndex(this.#github);
     const cache = cacheSettings(config.cache);
     if (cache) {
-      // Bind disk state to this policy and credential, including the identity behind "me".
-      const fingerprint = digest(JSON.stringify([this.#sources, config.starred, [...this.#disabled]]), token || "");
+      // Snapshots contain all records. Retain the v1 unfiltered key across filter changes.
+      const fingerprint = digest(JSON.stringify([this.#sources, config.starred, []]), token || "");
       this.#maxCacheAge = cache.maxAgeSeconds * 1000;
       this.#store = new SnapshotStore({ ...cache, directory: join(cache.directory, "snapshots-v1") }, fingerprint);
     }
   }
 
+  #stats() {
+    return { sources: this.#snapshots.size, skills: this.#records.size,
+      disabledSkills: this.#disabledCount, unmatchedDisabledSkills: [...this.#unmatched.values()] };
+  }
+
   #publish(snapshots) {
-    const records = new Map(), commits = [], unmatched = new Set(this.#disabled);
+    const records = new Map(), commits = [], unmatched = new Map(this.#disabled);
+    let disabledSkills = 0;
     for (const snapshot of snapshots.values()) {
       const { id, repo, commit } = snapshot;
       commits.push(id + ":" + commit);
       for (const record of snapshot.records) {
-        const key = id + "/" + record.meta.name;
-        if (this.#disabled.has(key)) { unmatched.delete(key); continue; }
+        const name = record.meta.name, key = id + "/" + name;
+        if (this.#disabled.size) {
+          let hidden = false;
+          for (const rule of [name, key, repo.toLowerCase() + "/" + name]) {
+            if (!this.#disabled.has(rule)) continue;
+            unmatched.delete(rule);
+            hidden = true;
+          }
+          if (hidden) { disabledSkills++; continue; }
+        }
         const source = { repo, commit, path: record.manifest.path };
         const dir = directory(record.manifest);
         const assets = new Map(record.assets.map(f => [relativePath(dir, f.path), f]));
@@ -125,8 +150,9 @@ export class Catalog {
     this.#snapshots = snapshots;
     this.#records = records;
     this.#version = digest(commits.sort().join("\n"));
-    return { sources: snapshots.size, skills: records.size,
-      disabledSkills: this.#disabled.size - unmatched.size, unmatchedDisabledSkills: [...unmatched] };
+    this.#disabledCount = disabledSkills;
+    this.#unmatched = unmatched;
+    return this.#stats();
   }
 
   // Called once before starting the first background refresh. Never re-read disk over live state.
@@ -166,10 +192,7 @@ export class Catalog {
   // A disk snapshot proves what was public at the last check. Only a new listing
   // can confirm that an automatic source is still selected for this account.
   async #activateStars(listing, limit, checksById) {
-    if (listing.err) {
-      if (listing.err.status === 401) this.#pendingStars.clear();
-      return;
-    }
+    if (listing.err) return;
     const selected = new Set(listing.candidates.slice(0, limit * 3).map(name => name.toLowerCase()));
     const entries = [...this.#pendingStars.values()].filter(entry =>
       selected.has(entry.repo.toLowerCase()) && Date.now() - entry.checkedAt <= this.#maxCacheAge);
@@ -222,6 +245,26 @@ export class Catalog {
     return snapshot;
   }
 
+  async #evict(id, summary) {
+    this.#persisted.delete(id);
+    if (!this.#store) return;
+    try { await this.#store.remove(id); }
+    catch { summary.errors.push({ reason: "cache_eviction_failed" }); }
+  }
+
+  // Positive visibility evidence revokes only those stars, independently of
+  // whether the candidate catalog can be committed. Never infer this from a
+  // missing page, an access error, or an ambiguous 403.
+  async #withdrawPrivateStars(ids, summary) {
+    const retained = new Map(this.#snapshots);
+    for (const id of ids) {
+      retained.delete(id);
+      this.#pendingStars.delete(id);
+      await this.#evict(id, summary);
+    }
+    if (retained.size !== this.#snapshots.size) this.#publish(retained);
+  }
+
   async #persist(snapshots, previous, summary) {
     const candidates = await Promise.all([...snapshots.values()].map(async snapshot => {
       const saved = this.#persisted.get(snapshot.id);
@@ -235,6 +278,7 @@ export class Catalog {
         // Preserve the exact previous record and its age on a transient failure.
         if (!accessDenied(err)) return saved;
       }
+      await this.#evict(snapshot.id, summary);
     }));
     const eligible = candidates.filter(Boolean);
     // A new star may have filled the slot of a blocked disk entry.
@@ -249,12 +293,16 @@ export class Catalog {
   }
 
   async #build() {
+    // A later page can fail after an earlier one confirmed a visibility change.
+    const privateRepos = new Set();
     const listing = this.#starred && starredCandidates(this.#starred, this.#sources,
-      path => this.#github.request(path, 2 * 1024 * 1024)).catch(err => ({ err }));
+      path => this.#github.request(path, 2 * 1024 * 1024), privateRepos).catch(err => ({ err }));
     const limit = Math.min(this.#starred?.maxRepos ?? 0, MAX_SOURCES - this.#sources.length);
     const checksById = new Map();
+    const pendingBefore = new Map(this.#pendingStars);
     if (this.#pendingStars.size) await this.#activateStars(await listing, limit, checksById);
     const next = new Map(), ids = new Set(this.#sources.map(s => s.id));
+    const revoked = new Set(), privateStars = new Set();
     const empty = new Map();
     const summary = { updated: 0, unchanged: 0, stale: 0, failed: 0, errors: [] };
     let count = 0, bytes = 0;
@@ -273,7 +321,10 @@ export class Catalog {
       }
       let { entry, err } = result;
       if (err) {
-        entry = accessDenied(err) ? undefined : previous;
+        if (accessDenied(err)) {
+          if (!source.auto) revoked.add(source.id);
+          if (err.code === "not_public") privateStars.add(source.id);
+        } else entry = previous;
         summary.errors.push(failure(source.repo, err, Boolean(entry)));
         if (!entry) { summary.failed++; return; }
         summary.stale++;
@@ -334,10 +385,17 @@ export class Catalog {
       const { candidates = [], listed = 0, pageLimitReached = false, err } = await listing;
       const stars = summary.starred = { listed, candidates: candidates.length, inspected: 0,
         repositories: [], skippedManifests: 0, pageLimitReached, inspectionLimitReached: false };
+      if (privateRepos.size) {
+        for (const old of [...this.#snapshots.values(), ...pendingBefore.values()]) {
+          if (!old.auto || !privateRepos.has(old.repo.toLowerCase())) continue;
+          privateStars.add(old.id);
+          this.#pendingStars.delete(old.id);
+        }
+      }
       if (err) {
         // A failed page is not proof that a user unstarred the missing repositories.
         for (const old of this.#snapshots.values()) {
-          if (!old.auto || err.status === 401) continue;
+          if (!old.auto || err.status === 401 || privateStars.has(old.id)) continue;
           next.set(old.id, old);
           stars.repositories.push(old.repo);
           summary.stale++;
@@ -368,6 +426,21 @@ export class Catalog {
         stars.inspectionLimitReached = stars.inspected < candidates.length;
       }
     }
+    // Do not publish an unsuccessful build or replace the disk index. A later
+    // attempt still needs any deferred stars not already activated above.
+    if (!next.size && summary.errors.length) {
+      for (const id of this.#snapshots.keys()) pendingBefore.delete(id);
+      this.#pendingStars = pendingBefore;
+      if (privateStars.size) await this.#withdrawPrivateStars(privateStars, summary);
+      const served = new Set([...this.#snapshots.values()].map(s => s.repo));
+      for (const item of summary.errors)
+        if (served.has(item.repo)) item.servingPreviousSnapshot = true;
+      Object.assign(summary, this.#stats(), { status: "failed", stale: this.#snapshots.size });
+      throw Object.assign(new Error("Catalog unavailable."), { summary });
+    }
+    // Commit a usable update only after removing revoked manual caches. These
+    // files can be served immediately at startup, before any visibility probes.
+    for (const id of revoked) await this.#evict(id, summary);
     this.#emptyCandidates = empty;
     const previous = this.#snapshots;
     Object.assign(summary, this.#publish(next));
@@ -375,8 +448,7 @@ export class Catalog {
       try { await this.#persist(next, previous, summary); }
       catch { summary.errors.push({ reason: "cache_write_failed" }); }
     }
-    summary.status = !summary.errors.length ? "ok" : next.size ? "partial" : "failed";
-    if (summary.status === "failed") throw Object.assign(new Error("Catalog unavailable."), { summary });
+    summary.status = summary.errors.length ? "partial" : "ok";
     return summary;
   }
   refresh() {

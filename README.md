@@ -100,39 +100,43 @@ Skill IDs include their source. For example, `public/skill-creator` and `team/sk
 
 ## Discover skills from GitHub stars
 
-Add a top-level `starred` block, with or without manual `sources`. This example follows the token owner's stars.
+Add a top-level `starred` block, with or without manual `sources`. The [starred example](skills.starred.example.json) follows the token owner's stars.
 
 ```json
 {
   "starred": {
     "user": "me",
-    "maxPages": 5,
-    "maxRepos": 50,
+    "maxPages": 20,
+    "maxRepos": 64,
     "exclude": ["owner/repo-to-skip"]
   }
 }
 ```
 
-- `"user": "me"` (case-insensitive) requires `GITHUB_TOKEN` and uses `/user/starred`. A GitHub username selects `/users/{username}/starred` and also works anonymously for public data. See [GitHub's starring API](https://docs.github.com/en/rest/activity/starring).
+- `"user": "me"` (case-insensitive) requires `GITHUB_TOKEN` and uses `/user/starred`. Omitting `user` defaults to `"me"`. A GitHub username selects `/users/{username}/starred` and also works anonymously for public data. See [GitHub's starring API](https://docs.github.com/en/rest/activity/starring).
 - When set, the token authenticates **all** GitHub reads, including listing pages, commits, trees, manifests and assets. Authentication failures never trigger an anonymous retry. Use the minimum permissions needed to read stars and repository contents.
 - Only **public**, active, non-fork repositories qualify for automatic discovery. Private repositories require an explicit source. Explicit repositories take precedence. Use `starred.exclude` to skip an entire automatic repository.
 - Candidates must advertise skills through their name or topics and have a valid `SKILL.md` at the root, in a top-level skill directory or under `skills/` (including `.curated` and `.experimental`). Conventional application scaffolds and deeply bundled skills are excluded. Add unusual layouts explicitly. Treat stars as bookmarks, never as trust endorsements.
-- The defaults scan five pages of up to 100 stars, newest first, and import up to 50 repositories. `maxPages` can be 1–20 and `maxRepos` can be 1–256. Manual sources consume the shared 256-source limit first. Inspection stops at three times the effective import limit. Check `starred.pageLimitReached` and `starred.inspectionLimitReached` in the refresh report.
+- The defaults scan up to 20 pages of 100 stars each, newest first, and import up to 64 repositories. `maxPages` can be 1–20 and `maxRepos` can be 1–256. Manual sources consume the shared 256-source limit first. Inspection stops at three times the effective import limit. Check `starred.pageLimitReached` and `starred.inspectionLimitReached` in the refresh report.
 
 ### Disable specific skills
 
-Copy exact IDs from `search_skills` into the top-level `disabledSkills` array. Starred sources have generated IDs, so use the full ID returned by the server.
+Use the top-level `disabledSkills` array for both manual and starred sources. Choose the scope of each entry.
+
+- `owner/repo/skill` hides that skill in the specified GitHub repository. Owner and repository names are case-insensitive.
+- `source-id/skill` hides an exact ID from `search_skills`, including generated starred IDs.
+- `skill` hides every skill with that name across all sources.
 
 ```json
 {
   "sources": [
     { "id": "team", "repo": "your-org/your-skills" }
   ],
-  "disabledSkills": ["team/old-review", "team/experimental"]
+  "disabledSkills": ["your-org/your-skills/old-review", "team/experimental", "scratchpad"]
 }
 ```
 
-The filter applies to search, instructions and direct asset reads, including after a disk restore. Other sources can still provide skills with the same name. Filtering happens after indexing. Disabled skills still count toward indexing limits and their public manifests may be in the local cache. There are no wildcard matches. The report includes a matched count and `unmatchedDisabledSkills`.
+The filter applies to search, instructions and direct asset reads, including after a disk restore. Restart after editing the filters. The server applies them to the existing index without invalidating cached manifests. Disabled skills still count toward indexing limits and their public manifests may be in the local cache. There are no wildcard matches. The report counts each hidden skill once, even if several rules match it, and lists unused rules under `unmatchedDisabledSkills`.
 
 ## Refresh and recovery
 
@@ -143,7 +147,8 @@ Each refresh resolves the commit and root tree SHA for each selected repository.
 The server publishes the completed refresh in one step. Existing repositories keep enough space for their previous snapshots while the server evaluates updates. If growth exceeds the skill or byte budget, the growing repository keeps its previous revision and reports `catalog_limit`.
 
 - A timeout, upstream failure or invalid manual manifest keeps the affected source's previous snapshot if available. Other sources can update. A source without a usable snapshot is skipped.
-- Repository access errors (401, non-rate-limit 403, 404 or 410) drop the affected snapshot. Confirmed private stars are also removed. A failed stars page preserves the selection already served by a running process unless the token is rejected with 401. A successful listing removes unstarred, excluded and newly private repositories.
+- If errors leave no usable sources, the refresh reports `failed` and keeps the last catalog and disk snapshots. Cached stars awaiting verification remain hidden and can be retried. A successful empty listing still clears the previous selection. A confirmed private star is always withdrawn.
+- When a partial refresh drops a manual source after a 401, 404, 410 or explicit permission denial, the server removes its cached file before publishing the update. An ambiguous 403 keeps the last good snapshot. A 403 indicating abuse detection or secondary throttling triggers the shared cooldown.
 - GitHub [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) pause new requests until the indicated retry time. Cached reads continue. The next scheduled or manual refresh can retry after the pause.
 
 Server stderr and `--check` report `status`, `updated`, `unchanged`, `stale`, `failed`, source and skill counts, and sanitized errors. `retryAt` is Unix time in milliseconds. A partial catalog is usable. `--check` exits nonzero for partial or failed results. Automatic discovery skips invalid or oversized individual manifests and reports them in `starred.skippedManifests`.
@@ -165,7 +170,7 @@ For local use choose a private, writable directory such as `.skills-cache`. Rela
 
 On startup, cached **explicit sources** are available immediately. Cached **starred sources** stay hidden until a fresh listing confirms membership and public visibility. Authenticated stars also require a successful repository visibility check. If GitHub is unavailable at startup, the server keeps those files for a later retry. Once verified, cached skills can be served while the server checks for new commits.
 
-`maxAgeSeconds` defaults to one day and limits disk restore age. Stale in-memory fallback during an outage has no time limit. Expired, corrupt and incompatible files are skipped. Source policy changes, filter changes or a different GitHub token invalidate prior snapshots.
+`maxAgeSeconds` defaults to one day and limits disk restore age. Stale in-memory fallback during an outage has no time limit. Expired, corrupt and incompatible files are skipped. Changing `sources`, `starred` or the GitHub token invalidates prior snapshots. Changing only `disabledSkills` reuses them.
 
 Cache files contain public skill bodies and asset metadata. Asset contents are fetched on demand. Private explicit sources stay in memory. With a token, the server checks explicit repository visibility before saving. A temporary failure of this check preserves the last verified public disk revision and its original timestamp. No bearer token or GitHub credential is written to disk. Protect the volume, including backups. Remove the managed directory while the server is stopped to discard cached data.
 

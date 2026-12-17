@@ -80,6 +80,21 @@ test('SnapshotStore constructor validates settings and 64-char lowercase sha256 
   assert.deepEqual(await store.load(), []);
 });
 
+test('targeted eviction is ordered after saves, idempotent and restricted to managed files', async t => {
+  const root = await makeTempDir(t);
+  const directory = join(root, 'cache');
+  const store = new SnapshotStore({ directory }, FP_A);
+  await store.remove('a');
+  const entries = ['a','b'].map(id => ({ id, checkedAt: Date.now() }));
+  await Promise.all([store.save(entries), store.remove('a')]);
+  await store.remove('a');
+  await assert.rejects(store.remove('../b'), /Invalid snapshot/);
+  const link = join(root, 'link');
+  await symlink(directory, link);
+  await assert.rejects(new SnapshotStore({ directory: link }, FP_A).remove('b'), /real directory/);
+  assert.deepEqual(await store.load(), [entries[1]]);
+});
+
 test('load returns [] on absent directory and save/load roundtrips versioned per-source JSON with owner-only perms', async (t) => {
   const root = await makeTempDir(t);
   const cacheDir = join(root, 'nested', 'cache');
