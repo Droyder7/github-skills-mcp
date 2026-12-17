@@ -1,0 +1,10 @@
+{
+  "sources": [
+    {
+      "id": "anthropic",
+      "repo": "anthropics/skills",
+      "ref": "main",
+      "paths": ["skills/skill-creator", "skills/brand-guidelines", "skills/doc-coauthoring"]
+    }
+  ]
+}
