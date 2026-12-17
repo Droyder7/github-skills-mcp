@@ -17,7 +17,7 @@ const USAGE = `Usage:
 stdio is the default. Both HTTP modes require SKILLS_MCP_HTTP_TOKEN (32+ characters).
 --http binds only to 127.0.0.1. --hosted binds 0.0.0.0 behind a private HTTPS proxy
 and requires SKILLS_MCP_PUBLIC_ORIGIN (e.g. https://skills.example.com). Never expose the backend port.
-Set GITHUB_TOKEN only if needed for configured sources. --refresh-seconds defaults to 0 (manual); SIGHUP refreshes without reloading the config.`;
+GITHUB_TOKEN authenticates all GitHub reads and is required for starred.user "me". --refresh-seconds defaults to 0 (manual); SIGHUP refreshes without reloading the config.`;
 class LocalError extends Error {}
 const log = message => process.stderr.write('[github-skills-mcp] ' + message + '\n');
 const maxBody = 64 * 1024;
@@ -29,15 +29,15 @@ async function configFrom(path) {
   const fh = await open(path, 'r').catch(() => { throw new LocalError('Could not open the config file. Pass --config with its absolute path.'); });
   try {
     const st = await fh.stat();
-    if (!st.isFile() || st.size > 128 * 1024) throw new LocalError('Config must be a regular JSON file of at most 128 KiB.');
-    const bytes = Buffer.alloc(128 * 1024 + 1);
+    if (!st.isFile() || st.size > 1024 * 1024) throw new LocalError('Config must be a regular JSON file of at most 1 MiB.');
+    const bytes = Buffer.alloc(1024 * 1024 + 1);
     let len = 0;
     while (len < bytes.length) {
       const { bytesRead } = await fh.read(bytes, len, bytes.length - len, null);
       if (!bytesRead) break;
       len += bytesRead;
     }
-    if (len >= bytes.length) throw new LocalError('Config exceeds 128 KiB.');
+    if (len >= bytes.length) throw new LocalError('Config exceeds 1 MiB.');
     try { return JSON.parse(bytes.toString('utf8', 0, len)); } catch { throw new LocalError('Config is not valid JSON.'); }
   } finally { await fh.close(); }
 }
@@ -128,29 +128,45 @@ async function main() {
   if (http && (token.length < 32 || token.length > 1024 || !/^[\x21-\x7e]+$/.test(token))) throw new LocalError('HTTP needs a separate random SKILLS_MCP_HTTP_TOKEN of 32–1024 printable non-space ASCII characters.');
   if (http && process.env.GITHUB_TOKEN && token === process.env.GITHUB_TOKEN) throw new LocalError('Use a separate MCP bearer token, never a GitHub credential.');
   const config = await configFrom(flags.config);
+  if (typeof config?.starred?.user === 'string' && config.starred.user.toLowerCase() === 'me' && !process.env.GITHUB_TOKEN) throw new LocalError('starred.user "me" requires GITHUB_TOKEN.');
   let catalog;
   try { catalog = new Catalog(config); } catch { throw new LocalError('Invalid catalog configuration. Check the example source schema.'); }
+  let ready = false, failed = false, active = null;
+  try {
+    const restored = await catalog.restore();
+    if (restored) {
+      ready = true;
+      log('Restored ' + restored.skills + ' skills from disk. Refreshing.');
+    }
+  } catch { log('Could not read the disk cache. Rebuilding from GitHub.'); }
   if (flags.check) {
-    try {
-      const summary = await catalog.refresh();
-      process.stdout.write(JSON.stringify({ ok: true, ...summary }) + '\n');
-    } catch (err) { throw new LocalError('Catalog check failed. ' + refreshFailure(err)); }
+    let summary;
+    try { summary = await catalog.refresh(); }
+    catch (err) {
+      if (!err.summary) throw new LocalError('Catalog check failed. ' + refreshFailure(err));
+      summary = err.summary;
+    }
+    const ok = summary.status === 'ok';
+    process.stdout.write(JSON.stringify({ ok, ...summary }) + '\n');
+    if (!ok) process.exitCode = 1;
     return;
   }
-  let ready = false, failed = false, active = null;
   const refresh = () => {
     if (active) return active;
-    active = Promise.resolve().then(() => catalog.refresh()).then(() => {
-      ready = true; failed = false; log('Catalog ready.');
+    active = catalog.refresh().then(summary => {
+      ready = true; failed = false;
+      log('Catalog ready. ' + JSON.stringify(summary));
     }, err => {
-      failed = true; log('Refresh failed; ' + (ready ? 'serving previous snapshot. ' : 'no snapshot available. ') + refreshFailure(err));
+      failed = true;
+      if (err.summary) ready = false;
+      log('Refresh failed. ' + (err.summary ? JSON.stringify(err.summary) : refreshFailure(err)));
     }).finally(() => { active = null; });
     return active;
   };
   const gate = async () => {
     // Allow protocol initialization immediately. Small catalogs often finish before first tool call.
-    if (!ready && active) await Promise.race([active, sleep(5000, null, { ref: false })]);
-    if (!ready) throw new NotReady(failed ? 'Catalog unavailable. Check server stderr; correct the source and restart or retry refresh with SIGHUP.' : 'Catalog is still indexing. Retry shortly.');
+    if (!ready && !catalog.hasSnapshot && active) await Promise.race([active, sleep(5000, null, { ref: false })]);
+    if (!ready && !catalog.hasSnapshot) throw new NotReady(failed ? 'Catalog unavailable. Check server stderr; correct the source and restart or retry refresh with SIGHUP.' : 'Catalog is still indexing. Retry shortly.');
   };
   const guarded = Object.fromEntries(['search', 'get', 'read'].map(name => [name, async (...args) => { await gate(); return catalog[name](...args); }]));
   const initial = refresh();

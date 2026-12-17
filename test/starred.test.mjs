@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import {mkdtemp, readdir, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import { Catalog } from '../src/catalog.mjs';
 
 const origin='https://api.github.com';
@@ -17,6 +20,7 @@ function fixture() {
   }
   function repo(name, entries, ref='HEAD') {
     const base = '/repos/'+name;
+    reply(base, row(name));
     const sha = createHash('sha1').update(name+ref).digest('hex');
     const treeSha = createHash('sha1').update('tree:'+name+ref).digest('hex');
     const tree = entries.map(entry => {
@@ -37,11 +41,12 @@ function fixture() {
     assert.equal(init.method,'GET');
     assert.equal(init.redirect,'error');
     calls.push({path, authorization:init.headers.Authorization});
-    return Response.json(...(index.get(path) ?? [{message:'not found'}, {status:404}]));
+    const [body, options] = index.get(path) ?? [{message:'not found'}, {status:404}];
+    return typeof body === 'function' ? body() : Response.json(body,options);
   };
-  const catalog = (opts = {}, sources) => new Catalog({
-    starred:{user:'example-user', ...opts}, ...(sources ? {sources} : {}),
-  }, {fetchImpl, token:'explicit-only-fixture-token'});
+  const catalog = (opts = {}, sources, token = 'fixture-token', extra = {}) => new Catalog({
+    ...extra, starred:{user:'example-user', ...opts}, ...(sources ? {sources} : {}),
+  }, {fetchImpl, token});
   return { reply,pages,repo,calls,catalog };
 }
 
@@ -76,10 +81,10 @@ test('starred discovery paginates locally and imports only dedicated public skil
   for(const bad of ['normal-app','private-skills','fork-skills','archived-skills','skip-skills']) {
     assert.equal(f.calls.some(x=>x.path.startsWith('/repos/some/'+bad+'/')),false);
   }
-  assert.ok(f.calls.every(call=>call.authorization===undefined));
+  assert.ok(f.calls.every(call=>call.authorization==='Bearer fixture-token'));
 });
 
-test('explicit sources win and only they use the private GitHub token', async () => {
+test('explicit sources win and all reads use the configured GitHub token', async () => {
   const f=fixture();
   f.pages([row('ACME/DEMO-SKILLS'),row('acme/fresh-skills')]);
   f.repo('acme/demo-skills',[['skills/notes/SKILL.md',manifest('notes')]],'main');
@@ -87,8 +92,8 @@ test('explicit sources win and only they use the private GitHub token', async ()
   const catalog=f.catalog({},[{id:'manual',repo:'acme/demo-skills',ref:'main'}]);
   assert.equal((await catalog.refresh()).sources,2);
   assert.ok(catalog.search().items.some(x=>x.id==='manual/notes'));
-  assert.ok(f.calls.filter(x=>x.path.startsWith('/repos/acme/demo-skills/')).every(x=>x.authorization==='Bearer explicit-only-fixture-token'));
-  assert.ok(f.calls.filter(x=>!x.path.startsWith('/repos/acme/demo-skills/')).every(x=>x.authorization===undefined));
+  assert.ok(f.calls.filter(x=>x.path.startsWith('/repos/acme/demo-skills/')).every(x=>x.authorization==='Bearer fixture-token'));
+  assert.ok(f.calls.filter(x=>!x.path.startsWith('/repos/acme/demo-skills/')).every(x=>x.authorization==='Bearer fixture-token'));
 });
 
 test('caps are visible and failed refresh preserves the last complete snapshot', async () => {
@@ -102,7 +107,10 @@ test('caps are visible and failed refresh preserves the last complete snapshot',
   assert.equal(f.calls.some(x=>x.path===route(2)),false);
   assert.equal(f.calls.some(x=>x.path.startsWith('/repos/acme/second-skills')),false);
   f.reply(route(1),{message:'limited'},{status:403});
-  await assert.rejects(c.refresh(), /HTTP 403/);
+  const partial=await c.refresh();
+  assert.equal(partial.status,'partial');
+  assert.equal(partial.stale,1);
+  assert.equal(partial.errors[0].reason,'http_403');
   assert.equal(c.search().items[0].name,'first');
   f.pages([]);
   assert.equal((await c.refresh()).skills,0);
@@ -149,4 +157,212 @@ test('the existing MCP tools discover and open an automatically imported skill',
     await client.close();
     await server.close();
   }
+});
+
+test('me uses the authenticated user endpoint and never imports private stars', async () => {
+  const f = fixture();
+  f.reply(route(1).replace('/users/example-user/', '/user/'), [
+    row('acme/public-skills'), row('acme/private-skills', {private:true, visibility:'private'}),
+  ]);
+  f.repo('acme/public-skills', [['SKILL.md',manifest('notes')]]);
+  assert.throws(() => f.catalog({user:'me'}, [], ''), /GITHUB_TOKEN/);
+  const catalog = f.catalog({user:'me'});
+  assert.equal((await catalog.refresh()).skills, 1);
+  assert.ok(f.calls.every(c => c.authorization === 'Bearer fixture-token'));
+  assert.ok(!f.calls.some(c => c.path.includes('private-skills')));
+});
+
+test('anonymous named discovery, exact disabled ID, unstar and public-to-private transitions', async () => {
+  const f = fixture();
+  const first=row('acme/first-skills'), second=row('acme/second-skills');
+  f.pages([first,second]);
+  for (const repo of [first,second]) f.repo(repo.full_name, [['SKILL.md',manifest('same')]]);
+  const catalog = f.catalog({}, [], '');
+  await catalog.refresh();
+  const [a,b] = catalog.search().items;
+  assert.ok(f.calls.every(c => c.authorization === undefined));
+  const filtered = f.catalog({}, [], '', {disabledSkills:[a.id]});
+  assert.equal((await filtered.refresh()).disabledSkills, 1);
+  assert.deepEqual(filtered.search().items, [b]);
+  assert.throws(() => filtered.get(a.id), /Unknown skill/);
+  f.pages([{...second, private:true, visibility:'private'}]);
+  assert.equal((await catalog.refresh()).skills, 0);
+  assert.deepEqual(catalog.search().items, []);
+});
+
+test('a broken starred page does not prevent explicit updates, and listing failures preserve old stars', async () => {
+  const f = fixture();
+  f.pages([row('acme/first-skills')]);
+  f.repo('acme/first-skills', [['SKILL.md',manifest('first')]]);
+  const c=f.catalog({}, [{id:'healthy',repo:'acme/manual'}]);
+  assert.equal((await c.refresh()).failed,1);
+  f.repo('acme/manual',[['SKILL.md',manifest('second')]]);
+  f.pages([], []);
+  f.reply(route(2), {message:'failed'}, {status:503});
+  const result = await c.refresh();
+  assert.equal(result.status, 'partial');
+  assert.equal(result.updated, 1);
+  assert.equal(result.stale, 1);
+  assert.deepEqual(c.search().items.map(s => s.name).sort(), ['first','second']);
+});
+
+test('unchanged starred candidates skip recursive trees even when no manifest qualified', async () => {
+  const f=fixture();
+  f.pages([row('acme/bundled-skills'),row('acme/team-skills')]);
+  f.repo('acme/bundled-skills',[['.claude/skills/extra/SKILL.md',manifest('extra')]]);
+  f.repo('acme/team-skills',[['skills/notes/SKILL.md',manifest('notes')]]);
+  const catalog=f.catalog();
+  await catalog.refresh();
+  f.calls.length=0;
+  const result=await catalog.refresh();
+  assert.equal(result.unchanged,1);
+  assert.equal(f.calls.length,4);
+  assert.ok(f.calls.some(c=>c.path==='/repos/acme/team-skills'));
+  assert.ok(!f.calls.some(c=>c.path.includes('/git/')));
+});
+
+test('starred disk restore preserves asset provenance and drops newly private repos on refresh', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'skills-stars-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const f=fixture();
+  const repo='acme/team-skills';
+  f.pages([row(repo)]);
+  const commit=f.repo(repo,[
+    ['skills/notes/SKILL.md',manifest('notes')],
+    ['skills/notes/references/layout.md','layout'],
+  ]);
+  const create=()=>f.catalog({}, [], 'fixture-token', {cache:{directory}});
+  const first=create();
+  await first.refresh();
+  const {id}=first.search().items[0];
+  const warm=create();
+  f.calls.length=0;
+  assert.equal(await warm.restore(),undefined);
+  assert.deepEqual(warm.search().items,[]);
+  assert.equal(f.calls.length,0);
+  assert.equal((await warm.refresh()).unchanged,1);
+  assert.ok(!f.calls.some(c=>c.path.includes('/git/')));
+  f.calls.length=0;
+  const read=await warm.read(id,'references/layout.md');
+  assert.equal(read.text,'layout');
+  assert.equal(read.source.commit,commit);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].authorization,'Bearer fixture-token');
+  f.pages([row(repo,{visibility:'private',private:true})]);
+  assert.equal((await warm.refresh()).skills,0);
+  assert.equal(await create().restore(),undefined);
+});
+
+test('mixed-case me always selects the authenticated account and requires its token', async () => {
+  const f=fixture();
+  f.reply(route(1).replace('/users/example-user/', '/user/'), []);
+  for (const user of ['Me','mE','ME']) {
+    assert.throws(()=>f.catalog({user},[],''),/GITHUB_TOKEN/);
+    assert.equal((await f.catalog({user}).refresh()).status,'ok');
+  }
+  assert.ok(f.calls.every(c=>c.path.startsWith('/user/starred?')));
+});
+
+test('a public listing cannot authorize a newly private or unverifiable starred revision', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'skills-visibility-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const f=fixture();
+  const repo='acme/changing-skills';
+  f.pages([row(repo)]);
+  f.repo(repo,[['SKILL.md',manifest('secret')]]);
+  f.repo('acme/manual',[['SKILL.md',manifest('manual')]]);
+  const create=()=>f.catalog({}, [{id:'manual',repo:'acme/manual'}], 'fixture-token', {cache:{directory}});
+  const c=create();
+  for(const [body,options,reason] of [
+    [row(repo,{private:true,visibility:'private'}),{},'not_public'],
+    [{},{status:503},'http_503'],
+    [{},{},'invalid_or_unavailable'],
+  ]) {
+    f.reply('/repos/'+repo,body,options);
+    const report=await c.refresh();
+    assert.equal(report.errors[0].reason,reason);
+    assert.equal(report.failed,1);
+    assert.equal(c.search({query:'secret'}).items.length,0);
+    assert.deepEqual(await readdir(join(directory,'snapshots-v1')),['snapshot-manual.json']);
+  }
+  const probe=f.calls.findIndex(c=>c.path==='/repos/'+repo);
+  assert.ok(f.calls.slice(0,probe).some(c=>c.path.startsWith('/repos/'+repo+'/git/blobs/')));
+});
+
+test('cached stars stay hidden on cold start until listing and visibility both succeed', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'skills-eligibility-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const f=fixture();
+  const repo='acme/demo-skills';
+  const create=()=>f.catalog({}, [], 'fixture-token', {cache:{directory}});
+  f.pages([row(repo)]);
+  f.repo(repo,[['SKILL.md',manifest('demo')]]);
+  await create().refresh();
+  for (const routePath of [route(1),'/repos/'+repo]) {
+    const warm=create();
+    await warm.restore();
+    assert.deepEqual(warm.search().items,[]);
+    f.reply(routePath,{},{status:503});
+    await assert.rejects(warm.refresh(), err=>err.summary.errors[0].reason==='http_503');
+    assert.deepEqual(warm.search().items,[]);
+    f.pages([row(repo)]);
+    f.reply('/repos/'+repo,row(repo));
+  }
+  const recovered=create();
+  await recovered.restore();
+  assert.equal((await recovered.refresh()).unchanged,1);
+  const hidden=create();
+  await hidden.restore();
+  f.reply('/repos/'+repo,row(repo,{private:true,visibility:'private'}));
+  await assert.rejects(hidden.refresh(),err=>err.summary.errors[0].reason==='not_public');
+  assert.deepEqual(hidden.search().items,[]);
+  f.reply('/repos/'+repo,row(repo));
+  const fresh=create();
+  await fresh.restore();
+  assert.equal((await fresh.refresh()).updated,1);
+  f.pages([]);
+  const unstarred=create();
+  await unstarred.restore();
+  assert.equal((await unstarred.refresh()).skills,0);
+  assert.deepEqual(unstarred.search().items,[]);
+});
+
+test('a visibility change revokes an unchanged authenticated star despite a stale listing', async () => {
+  const f=fixture();
+  const repo='acme/unchanged-skills';
+  f.pages([row(repo)]);
+  f.repo(repo,[['SKILL.md',manifest('notes')]]);
+  const c=f.catalog();
+  assert.equal((await c.refresh()).skills,1);
+  f.calls.length=0;
+  f.reply('/repos/'+repo,row(repo,{private:true,visibility:'private'}));
+  await assert.rejects(c.refresh(),err=>err.summary.errors[0].reason==='not_public');
+  assert.ok(!f.calls.some(call=>call.path.includes('/git/')));
+  assert.deepEqual(c.search().items,[]);
+});
+
+test('verified cached stars are readable before commit lookup finishes', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'skills-warm-stars-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const f=fixture();
+  const repo='acme/warm-skills';
+  const create=()=>f.catalog({}, [], 'fixture-token', {cache:{directory}});
+  f.pages([row(repo)]);
+  const sha=f.repo(repo,[['SKILL.md',manifest('notes')]]);
+  await create().refresh();
+  const warm=create();
+  await warm.restore();
+  const started=Promise.withResolvers(), resume=Promise.withResolvers();
+  f.reply('/repos/'+repo+'/commits/HEAD',async () => {
+    started.resolve();
+    await resume.promise;
+    return Response.json({}, {status:503});
+  });
+  const refresh=warm.refresh();
+  await Promise.race([started.promise,refresh]);
+  try {
+    assert.ok(warm.hasSnapshot);
+    assert.equal(warm.search().items[0].source.commit,sha);
+  } finally { resume.resolve(); }
+  assert.equal((await refresh).stale,1);
 });

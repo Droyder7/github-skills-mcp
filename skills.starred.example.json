@@ -2,7 +2,8 @@
   "starred": {
     "user": "your-github-username",
     "maxPages": 5,
-    "maxRepos": 12,
+    "maxRepos": 50,
     "exclude": []
-  }
+  },
+  "disabledSkills": []
 }

@@ -1,42 +1,10 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { parseDocument } from "yaml";
-import { autoSource, dedicatedManifests, repoName, starredCandidates, starredSettings } from "./starred.mjs";
+import { join } from "node:path";
+import { autoSource, MAX_SOURCES, repoName, starredCandidates, starredSettings } from "./starred.mjs";
+import { GitHubClient } from "./github.mjs";
+import { cacheSettings, SnapshotStore } from "./cache.mjs";
+import { MAX, directory, relativePath, normalPath, RepositoryIndex, restoreSnapshot, slug, supportedAsset } from "./repository.mjs";
 
-// Catalog operations read Git objects; no repository is cloned, checked out or run.
-const MAX = Object.freeze({
-  sources: 32,
-  roots: 32,
-  tree: 8 * 1024 * 1024,
-  entries: 60000,
-  skills: 1000,
-  manifest: 96 * 1024,
-  frontmatter: 16 * 1024,
-  totalManifests: 24 * 1024 * 1024,
-  assets: 256,
-  asset: 128 * 1024,
-  blobCache: 16 * 1024 * 1024,
-  concurrency: 6,
-});
-const slug = (s) =>
-  typeof s === "string" &&
-  s.length <= 64 &&
-  /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s);
-const sha = (s) => typeof s === "string" && /^[0-9a-f]{40}$/.test(s);
-const normalPath = (s) =>
-  typeof s === "string" &&
-  s.length > 0 &&
-  s.length <= 512 &&
-  !/[\\\u0000-\u001f\u007f:#?%]/.test(s) &&
-  s.split("/").every((x) => x && x !== "." && x !== "..");
-const supportedAsset = (p) =>
-  normalPath(p) &&
-  /^(references|scripts|assets)\//.test(p) &&
-  !p.split("/").some((s) => s.startsWith(".")) &&
-  /\.(?:md|mdx|txt|rst|csv|tsv|json|jsonl|ya?ml|toml|ini|xml|html?|css|sql|py|js|jsx|mjs|cjs|ts|tsx|sh|bash|zsh|fish|ps1|rb|go|rs|java|kt|kts|lua|r|pl|php|c|cc|cpp|h|hpp|css|svg|jinja2?|j2|tmpl)$/i.test(
-    p,
-  );
-const inRoot = (p, roots) =>
-  roots.some((x) => x === "" || p === x || p.startsWith(`${x}/`));
 const digest = (...chunks) => {
   const h = createHash("sha256");
   for (const c of chunks) h.update(c);
@@ -48,12 +16,14 @@ function error(s) {
 }
 function settings(config, starred) {
   const sources = config?.sources ?? [];
-  if (!Array.isArray(sources) || sources.length > MAX.sources ||
-      (!sources.length && !starred) || (sources.length === MAX.sources && starred))
-    error("Configure sources, a starred user, or both within the 32-source limit.");
+  if (!Array.isArray(sources) || sources.length > MAX_SOURCES ||
+      (!sources.length && !starred) || (sources.length === MAX_SOURCES && starred))
+    error("Configure sources, a starred user, or both within the 256-source limit.");
   const ids = new Set();
   return sources.map((s) => {
     if (!slug(s?.id) || ids.has(s.id)) error("Invalid or duplicate source id.");
+    if (Object.keys(s).some(key => !["id", "repo", "ref", "paths"].includes(key)))
+      error("Unknown source setting. Use id, repo, ref and paths.");
     ids.add(s.id);
     if (!repoName(s.repo)) error("Expected GitHub repository owner/name.");
     const ref = s.ref ?? "HEAD";
@@ -64,7 +34,7 @@ function settings(config, starred) {
       ref.includes("..")
     )
       error("Invalid Git ref.");
-    const roots = s.paths ?? ["."];
+    const roots = s.paths === undefined ? ["."] : s.paths;
     if (
       !Array.isArray(roots) ||
       !roots.length ||
@@ -80,348 +50,334 @@ function settings(config, starred) {
     };
   });
 }
-async function boundedJson(response, limit) {
-  if (!response.body?.getReader) error("Missing GitHub response body.");
-  const reader = response.body.getReader();
-  let n = 0;
-  const pieces = [];
-  try {
-    if (Number(response.headers?.get("content-length")) > limit)
-      error("GitHub response exceeds size limit.");
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      n += value.byteLength;
-      if (n > limit) error("GitHub response exceeds size limit.");
-      pieces.push(value);
-    }
-    return JSON.parse(Buffer.concat(pieces, n).toString("utf8"));
-  } catch (e) {
-    try {
-      await reader.cancel();
-    } catch {}
-    throw e;
-  } finally {
-    reader.releaseLock();
-  }
+
+function disabledSettings(value = []) {
+  if (!Array.isArray(value) || value.length > MAX.skills || !value.every(id => {
+    const parts = typeof id === "string" ? id.split("/") : [];
+    return parts.length === 2 && parts.every(slug);
+  })) error("Expected disabledSkills to contain exact source/skill ids.");
+  return new Set(value);
 }
-const immutableEntry = (x) =>
-  x?.type === "blob" &&
-  (x.mode === "100644" || x.mode === "100755") &&
-  sha(x.sha) &&
-  Number.isSafeInteger(x.size) &&
-  x.size >= 0 &&
-  normalPath(x.path);
-async function pool(items, fn) {
-  let i = 0,
-    failure;
-  const res = new Array(items.length);
-  await Promise.all(
-    Array.from(
-      { length: Math.min(MAX.concurrency, items.length) },
-      async () => {
-        while (i < items.length && !failure) {
-          const ix = i++;
-          try {
-            res[ix] = await fn(items[ix]);
-          } catch (e) {
-            failure = e;
-          }
-        }
-      },
-    ),
-  );
-  if (failure) throw failure;
-  return res;
+
+function failure(repo, err, stale) {
+  const reason = err.retryAt ? "rate_limited" : err.status ? "http_" + err.status :
+    err.code ?? "invalid_or_unavailable";
+  return { repo, reason, servingPreviousSnapshot: stale,
+    ...(err.retryAt ? { retryAt: err.retryAt } : {}) };
 }
-function readMetadata(text, dir) {
-  const match = /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text);
-  if (
-    !match ||
-    match.index !== 0 ||
-    Buffer.byteLength(match[1]) > MAX.frontmatter
-  )
-    error("Invalid or oversized SKILL.md frontmatter.");
-  const doc = parseDocument(match[1], {
-    schema: "core",
-    strict: true,
-    uniqueKeys: true,
-    prettyErrors: false,
-  });
-  if (doc.errors.length || doc.warnings.length)
-    error("Invalid or unsupported YAML frontmatter.");
-  let v;
-  try {
-    v = doc.toJS({ maxAliasCount: 0 });
-  } catch {
-    error("Unsupported YAML frontmatter structure.");
-  }
-  if (!slug(v?.name) || (dir && dir.split("/").at(-1) !== v.name))
-    error("Skill name must be a lowercase slug matching its directory.");
-  if (
-    typeof v.description !== "string" ||
-    !v.description.trim() ||
-    v.description.length > 1024 ||
-    /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v.description)
-  )
-    error("Missing or invalid skill description.");
-  const raw = v.metadata?.tags ?? v.tags;
-  const tags = (
-    Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : []
-  )
-    .filter((t) => typeof t === "string")
-    .map((t) => t.trim())
-    .filter((t) => t.length && t.length <= 64 && !/[\x00-\x1f\x7f]/.test(t))
-    .slice(0, 16);
-  return {
-    name: v.name,
-    description: v.description.trim(),
-    ...(tags.length ? { tags: [...new Set(tags)] } : {}),
-  };
+
+function accessDenied(err) {
+  return err.code === "not_public" || (!err.retryAt && [401, 403, 404, 410].includes(err.status));
 }
-class BlobCache {
-  #values = new Map();
-  #bytes = 0;
-  get(key) {
-    const e = this.#values.get(key);
-    if (e) {
-      this.#values.delete(key);
-      this.#values.set(key, e);
-    }
-    return e;
-  }
-  set(key, text, size) {
-    if (this.#values.has(key)) return;
-    this.#values.set(key, { text, size });
-    this.#bytes += size;
-    while (this.#bytes > MAX.blobCache || this.#values.size > 2048) {
-      const k = this.#values.keys().next().value;
-      this.#bytes -= this.#values.get(k).size;
-      this.#values.delete(k);
-    }
-  }
-}
-/** In-memory, commit-pinned registry. Explicit and opt-in public starred sources. */
+
+// The assembled catalog is immutable for readers until all source decisions are complete.
 export class Catalog {
   #sources;
   #starred;
-  #fetch;
-  #token;
-  #cache = new BlobCache();
+  #disabled;
+  #github;
+  #authenticated;
+  #index;
+  #store;
+  #persisted = new Map();
+  #pendingStars = new Map();
+  #maxCacheAge;
+  #snapshots = new Map();
+  #emptyCandidates = new Map();
   #records = new Map();
   #version = "";
   #refreshing;
   #cursorKey = randomBytes(32);
-  constructor(
-    config,
-    { fetchImpl = globalThis.fetch, token = process.env.GITHUB_TOKEN } = {},
-  ) {
+
+  constructor(config, { fetchImpl = globalThis.fetch, token = process.env.GITHUB_TOKEN } = {}) {
+    if (config && Object.keys(config).some(key => !["sources", "starred", "disabledSkills", "cache"].includes(key)))
+      error("Unknown catalog setting.");
     this.#starred = starredSettings(config?.starred);
     this.#sources = settings(config, this.#starred);
-    if (typeof fetchImpl !== "function")
-      error("Fetch implementation required.");
-    this.#fetch = fetchImpl;
-    this.#token = token;
-  }
-  async #api(repo, route, limit, publicOnly = false) {
-    return (await this.#request(`/repos/${repo}/${route}`, limit, publicOnly)).body;
-  }
-  async #request(path, limit, publicOnly) {
-    let res;
-    try {
-      res = await this.#fetch(`https://api.github.com${path}`, {
-        method: "GET",
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "github-skills-mcp",
-          ...(!publicOnly && this.#token ? { Authorization: `Bearer ${this.#token}` } : {}),
-        },
-      });
-    } catch {
-      error("GitHub request failed or timed out.");
+    this.#disabled = disabledSettings(config.disabledSkills);
+    if (this.#starred?.user === "me" && !token) error("starred.user me requires GITHUB_TOKEN.");
+    this.#authenticated = Boolean(token);
+    this.#github = new GitHubClient({ fetchImpl, token, concurrency: MAX.concurrency });
+    this.#index = new RepositoryIndex(this.#github);
+    const cache = cacheSettings(config.cache);
+    if (cache) {
+      // Bind disk state to this policy and credential, including the identity behind "me".
+      const fingerprint = digest(JSON.stringify([this.#sources, config.starred, [...this.#disabled]]), token || "");
+      this.#maxCacheAge = cache.maxAgeSeconds * 1000;
+      this.#store = new SnapshotStore({ ...cache, directory: join(cache.directory, "snapshots-v1") }, fingerprint);
     }
-    if (!res.ok) {
+  }
+
+  #publish(snapshots) {
+    const records = new Map(), commits = [], unmatched = new Set(this.#disabled);
+    for (const snapshot of snapshots.values()) {
+      const { id, repo, commit } = snapshot;
+      commits.push(id + ":" + commit);
+      for (const record of snapshot.records) {
+        const key = id + "/" + record.meta.name;
+        if (this.#disabled.has(key)) { unmatched.delete(key); continue; }
+        const source = { repo, commit, path: record.manifest.path };
+        const dir = directory(record.manifest);
+        const assets = new Map(record.assets.map(f => [relativePath(dir, f.path), f]));
+        records.set(key, { meta: { id: key, ...record.meta, source }, assets, body: record.body });
+      }
+    }
+    this.#snapshots = snapshots;
+    this.#records = records;
+    this.#version = digest(commits.sort().join("\n"));
+    return { sources: snapshots.size, skills: records.size,
+      disabledSkills: this.#disabled.size - unmatched.size, unmatchedDisabledSkills: [...unmatched] };
+  }
+
+  // Called once before starting the first background refresh. Never re-read disk over live state.
+  async restore() {
+    if (!this.#store || this.#refreshing || this.#snapshots.size) return;
+    const explicit = new Map(this.#sources.map(s => [s.id, s]));
+    const ids = new Set(explicit.keys()), snapshots = new Map();
+    let count = 0, bytes = 0, stars = 0;
+    for (const saved of await this.#store.load()) {
       try {
-        await res.body?.cancel();
-      } catch {}
-      throw Object.assign(new Error(
-        `GitHub request failed (HTTP ${res.status}). Check repo access, ref, or API rate limit.`,
-      ), { status: res.status });
+        let source = explicit.get(saved.id);
+        if (saved.auto) {
+          if (!this.#starred || stars >= this.#starred.maxRepos || stars + explicit.size >= MAX_SOURCES ||
+              !repoName(saved.repo) || this.#starred.exclude.has(saved.repo.toLowerCase()) ||
+              this.#sources.some(s => s.repo.toLowerCase() === saved.repo.toLowerCase())) continue;
+          source = autoSource(saved.repo, ids);
+        }
+        if (!source || snapshots.has(saved.id)) continue;
+        const entry = restoreSnapshot(saved, source);
+        if (count + entry.records.length > MAX.skills || bytes + entry.bytes > MAX.totalManifests) continue;
+        count += entry.records.length;
+        bytes += entry.bytes;
+        if (saved.auto) { stars++; ids.add(entry.id); }
+        snapshots.set(entry.id, entry);
+      } catch {
+        // One invalid cache record must not prevent recovery of healthy repositories.
+      }
     }
-    try {
-      const hasNext = /;\s*rel="next"(?:\s*[,;]|\s*$)/i.test(res.headers?.get("link") ?? "");
-      return { body: await boundedJson(res, limit), hasNext };
-    } catch {
-      error("Invalid, timed-out or oversized GitHub response.");
-    }
+    if (this.#refreshing || this.#snapshots.size) return;
+    this.#persisted = snapshots;
+    const immediate = new Map();
+    for (const [id, entry] of snapshots)
+      (entry.auto ? this.#pendingStars : immediate).set(id, entry);
+    if (immediate.size) return this.#publish(immediate);
   }
-  async #blob(repo, b, max, publicOnly = false) {
-    if (b.size > max) error("File exceeds the read limit.");
-    const key = `${publicOnly ? "public" : "configured"}/${repo}/${b.sha}`,
-      cached = this.#cache.get(key);
-    if (cached && cached.size === b.size) return cached.text;
-    const data = await this.#api(repo, `git/blobs/${b.sha}`, 2 * max + 8192, publicOnly);
-    if (
-      data?.encoding !== "base64" ||
-      data.sha !== b.sha ||
-      data.size !== b.size ||
-      typeof data.content !== "string"
-    )
-      error("Invalid Git blob.");
-    const base64 = data.content.replace(/[\r\n]/g, "");
-    if (
-      base64.length !== Math.ceil(b.size / 3) * 4 ||
-      !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)
-    )
-      error("Invalid Git blob encoding.");
-    const bytes = Buffer.from(base64, "base64");
-    if (
-      bytes.length !== b.size ||
-      createHash("sha1")
-        .update(`blob ${bytes.length}\0`)
-        .update(bytes)
-        .digest("hex") !== b.sha
-    )
-      error("Git blob integrity mismatch.");
-    let text;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      error("Binary or invalid UTF-8 file.");
+
+  // A disk snapshot proves what was public at the last check. Only a new listing
+  // can confirm that an automatic source is still selected for this account.
+  async #activateStars(listing, limit, checksById) {
+    if (listing.err) {
+      if (listing.err.status === 401) this.#pendingStars.clear();
+      return;
     }
-    if (text.includes("\0")) error("Binary or invalid UTF-8 file.");
-    this.#cache.set(key, text, b.size);
-    return text;
+    const selected = new Set(listing.candidates.slice(0, limit * 3).map(name => name.toLowerCase()));
+    const entries = [...this.#pendingStars.values()].filter(entry =>
+      selected.has(entry.repo.toLowerCase()) && Date.now() - entry.checkedAt <= this.#maxCacheAge);
+    const checks = await Promise.allSettled(entries.map(entry => this.#requirePublic(entry.repo)));
+    this.#pendingStars.clear();
+    const warm = new Map(this.#snapshots);
+    let count = 0, bytes = 0, stars = 0;
+    for (const entry of warm.values()) {
+      count += entry.records.length;
+      bytes += entry.bytes;
+      if (entry.auto) stars++;
+    }
+    for (const [index, entry] of entries.entries()) {
+      const check = checks[index];
+      if (check.status === "rejected") {
+        checksById.set(entry.id, { err: check.reason });
+        continue;
+      }
+      if (stars >= limit || count + entry.records.length > MAX.skills || bytes + entry.bytes > MAX.totalManifests) continue;
+      checksById.set(entry.id, { commit: entry.commit });
+      warm.set(entry.id, entry);
+      stars++;
+      count += entry.records.length;
+      bytes += entry.bytes;
+    }
+    if (warm.size > this.#snapshots.size) this.#publish(warm);
   }
+
+  get hasSnapshot() { return this.#snapshots.size > 0; }
+
+  async #isPublic(repo) {
+    const { body } = await this.#github.request("/repos/" + repo, 256 * 1024);
+    if (body?.private === true || ["private", "internal"].includes(body?.visibility)) return false;
+    if (body?.private !== false || body.visibility !== "public")
+      throw new Error("Missing GitHub repository visibility.");
+    return true;
+  }
+
+  async #requirePublic(repo) {
+    if (this.#authenticated && !await this.#isPublic(repo))
+      throw Object.assign(new Error("Starred repository is no longer public."), { code: "not_public" });
+  }
+
+  async #load(job, verifiedCommit) {
+    const snapshot = await job.load();
+    // Authenticated reads can succeed after a public star turns private.
+    // Revalidate newly fetched content before it can reach either catalog or disk.
+    if (job.source.auto && snapshot.records.length && verifiedCommit !== snapshot.commit)
+      await this.#requirePublic(job.source.repo);
+    return snapshot;
+  }
+
+  async #persist(snapshots, previous, summary) {
+    const candidates = await Promise.all([...snapshots.values()].map(async snapshot => {
+      const saved = this.#persisted.get(snapshot.id);
+      // A transient source error must never promote an unverified snapshot.
+      if (previous.get(snapshot.id) === snapshot) return saved;
+      if (!this.#authenticated || snapshot.auto) return snapshot;
+      try {
+        if (await this.#isPublic(snapshot.repo)) return snapshot;
+      } catch (err) {
+        summary.errors.push({ repo: snapshot.repo, reason: "cache_visibility_unknown" });
+        // Preserve the exact previous record and its age on a transient failure.
+        if (!accessDenied(err)) return saved;
+      }
+    }));
+    const eligible = candidates.filter(Boolean);
+    // A new star may have filled the slot of a blocked disk entry.
+    let available = Math.min(this.#starred?.maxRepos ?? 0, MAX_SOURCES - this.#sources.length)
+      - eligible.filter(s => s.auto).length;
+    for (const [id, entry] of this.#pendingStars) {
+      if (available > 0) { eligible.push(entry); available--; }
+      else this.#pendingStars.delete(id);
+    }
+    await this.#store.save(eligible);
+    this.#persisted = new Map(eligible.map(entry => [entry.id, entry]));
+  }
+
   async #build() {
-    const next = new Map(),
-      commits = [];
-    let totalBytes = 0;
-    const ids = new Set(this.#sources.map(source => source.id));
-    let candidates = [], starred;
-    if (this.#starred) {
-      const { candidates: repos, listed, pageLimitReached } = await starredCandidates(
-        this.#starred, this.#sources, path => this.#request(path, 2 * 1024 * 1024, true),
-      );
-      candidates = repos;
-      starred = {
-        listed, candidates: candidates.length, inspected: 0, repositories: [],
-        skippedManifests: 0, pageLimitReached, inspectionLimitReached: false,
+    const listing = this.#starred && starredCandidates(this.#starred, this.#sources,
+      path => this.#github.request(path, 2 * 1024 * 1024)).catch(err => ({ err }));
+    const limit = Math.min(this.#starred?.maxRepos ?? 0, MAX_SOURCES - this.#sources.length);
+    const checksById = new Map();
+    if (this.#pendingStars.size) await this.#activateStars(await listing, limit, checksById);
+    const next = new Map(), ids = new Set(this.#sources.map(s => s.id));
+    const empty = new Map();
+    const summary = { updated: 0, unchanged: 0, stale: 0, failed: 0, errors: [] };
+    let count = 0, bytes = 0;
+    // Each previous snapshot owns its space until it is replaced or removed.
+    // A growing source cannot evict another source's fallback, even across batches.
+    for (const old of this.#snapshots.values()) {
+      count += old.records.length;
+      bytes += old.bytes;
+    }
+    const fits = (skills, size) => count + skills <= MAX.skills && bytes + size <= MAX.totalManifests;
+    const accept = (source, result) => {
+      const previous = this.#snapshots.get(source.id);
+      if (previous) {
+        count -= previous.records.length;
+        bytes -= previous.bytes;
+      }
+      let { entry, err } = result;
+      if (err) {
+        entry = accessDenied(err) ? undefined : previous;
+        summary.errors.push(failure(source.repo, err, Boolean(entry)));
+        if (!entry) { summary.failed++; return; }
+        summary.stale++;
+      } else {
+        if (source.auto) {
+          summary.starred.skippedManifests += entry.skippedManifests;
+          if (!entry.records.length) {
+            empty.set(source.id, entry);
+            return;
+          }
+        }
+        if (previous?.commit === entry.commit) summary.unchanged++;
+        else summary.updated++;
+      }
+      if (source.auto) summary.starred.repositories.push(source.repo);
+      count += entry.records.length;
+      bytes += entry.bytes;
+      next.set(entry.id, entry);
+    };
+    // Inspect trees concurrently. Reserve catalog capacity in config order before
+    // starting expensive downloads, then release unused space when a source fails.
+    const batch = async sources => {
+      const plans = await Promise.allSettled(sources.map(s =>
+        this.#index.prepare(s, this.#snapshots.get(s.id) ?? this.#emptyCandidates.get(s.id))));
+      let pending = [], reservedCount = 0, reservedBytes = 0;
+      const flush = async () => {
+        const results = await Promise.allSettled(pending.map(job => this.#load(job, checksById.get(job.source.id)?.commit)));
+        results.forEach((result, i) => accept(pending[i].source, { entry: result.value, err: result.reason }));
+        pending = [];
+        reservedCount = reservedBytes = 0;
       };
-    }
-    const maxStarRepos = Math.min(this.#starred?.maxRepos ?? 0, MAX.sources - this.#sources.length);
-    const maxInspected = maxStarRepos * 3;
-    for (const source of [...this.#sources, ...candidates]) {
-      const auto = typeof source === "string";
-      if (auto && (starred.repositories.length >= maxStarRepos || starred.inspected >= maxInspected)) {
-        starred.inspectionLimitReached = true;
-        break;
+      for (const [i, plan] of plans.entries()) {
+        const source = sources[i];
+        if (plan.status === "rejected") {
+          await flush();
+          accept(source, { err: plan.reason });
+          continue;
+        }
+        const job = plan.value;
+        const old = this.#snapshots.get(source.id);
+        const growth = Math.max(0, job.count - (old?.records.length ?? 0));
+        const extraBytes = Math.max(0, job.bytes - (old?.bytes ?? 0));
+        if (!fits(reservedCount + growth, reservedBytes + extraBytes)) await flush();
+        if (!fits(growth, extraBytes)) {
+          accept(source, { err: { code: "catalog_limit" } });
+          continue;
+        }
+        pending.push({ source, load: job.load });
+        reservedCount += growth;
+        reservedBytes += extraBytes;
       }
-      const s = auto ? autoSource(source, ids) : source;
-      if (auto) { starred.inspected++; ids.add(s.id); }
-      let c, tree;
-      try {
-        c = await this.#api(
-          s.repo, `commits/${encodeURIComponent(s.ref)}`, 2 * 1024 * 1024, auto,
-        );
-        if (!sha(c?.sha) || !sha(c.commit?.tree?.sha))
-          error(`Invalid commit in ${s.id}.`);
-        if (sha(s.ref.toLowerCase()) && c.sha !== s.ref.toLowerCase())
-          error(`Configured commit mismatch in ${s.id}.`);
-        tree = await this.#api(
-          s.repo, `git/trees/${c.commit.tree.sha}?recursive=1`, MAX.tree, auto,
-        );
-      } catch (e) {
-        // Public repos can disappear or become private between listing and read.
-        if (auto && (e.status === 404 || e.status === 409)) continue;
-        throw e;
-      }
-      const commit = c.sha;
-      if (
-        tree?.truncated !== false ||
-        !Array.isArray(tree.tree) ||
-        tree.tree.length > MAX.entries
-      ) {
-        if (auto && tree?.truncated === true) continue;
-        error(`Incomplete or oversized Git tree in ${s.id}; configure a smaller source repository.`);
-      }
-      const files = tree.tree.filter(
-        (x) => immutableEntry(x) && inRoot(x.path, s.roots),
-      );
-      const manifests = (auto
-        ? dedicatedManifests(tree.tree, files)
-        : files.filter(f => f.path === "SKILL.md" || f.path.endsWith("/SKILL.md")))
-        .sort((a, b) => cmp(a.path, b.path));
-      if (auto && !manifests.length) continue;
-      if (next.size + manifests.length > MAX.skills)
-        error("Too many skills in configured sources.");
-      const byDir = new Map();
-      for (const m of manifests) {
-        if (m.size > MAX.manifest && auto) { starred.skippedManifests++; continue; }
-        totalBytes += m.size;
-        if (m.size > MAX.manifest || totalBytes > MAX.totalManifests)
-          error("Manifest byte budget exceeded.");
-        const dir = m.path === "SKILL.md" ? "" : m.path.slice(0, -9);
-        if (byDir.has(dir)) error("Duplicate skill path.");
-        byDir.set(dir, { m, assets: new Map() });
-      }
-      // Associate with the nearest skill; nested skills never leak files into a parent.
-      for (const f of files) {
-        if (f.path === "SKILL.md" || f.path.endsWith("/SKILL.md")) continue;
-        let cut = f.path.lastIndexOf("/");
-        for (;;) {
-          const dir = cut === -1 ? "" : f.path.slice(0, cut),
-            node = byDir.get(dir);
-          if (node) {
-            const rel = dir ? f.path.slice(dir.length + 1) : f.path;
-            if (f.size <= MAX.asset && supportedAsset(rel)) {
-              if (node.assets.size >= MAX.assets) {
-                if (!auto) error("Too many assets in one skill.");
-              } else node.assets.set(rel, f);
+      await flush();
+    };
+    for (let i = 0; i < this.#sources.length; i += MAX.concurrency)
+      await batch(this.#sources.slice(i, i + MAX.concurrency));
+
+    if (listing) {
+      const { candidates = [], listed = 0, pageLimitReached = false, err } = await listing;
+      const stars = summary.starred = { listed, candidates: candidates.length, inspected: 0,
+        repositories: [], skippedManifests: 0, pageLimitReached, inspectionLimitReached: false };
+      if (err) {
+        // A failed page is not proof that a user unstarred the missing repositories.
+        for (const old of this.#snapshots.values()) {
+          if (!old.auto || err.status === 401) continue;
+          next.set(old.id, old);
+          stars.repositories.push(old.repo);
+          summary.stale++;
+        }
+        summary.errors.push(failure("starred", err, stars.repositories.length > 0));
+      } else {
+        const inspect = Math.min(candidates.length, limit * 3);
+        while (stars.inspected < inspect && stars.repositories.length < limit) {
+          const size = Math.min(MAX.concurrency, limit - stars.repositories.length, inspect - stars.inspected);
+          const sources = [];
+          for (const repo of candidates.slice(stars.inspected, stars.inspected + size)) {
+            try {
+              const source = autoSource(repo, ids);
+              ids.add(source.id);
+              const err = checksById.get(source.id)?.err;
+              if (err) {
+                if (!accessDenied(err)) this.#pendingStars.set(source.id, this.#persisted.get(source.id));
+                accept(source, { err });
+              } else sources.push(source);
+            } catch {
+              summary.failed++;
+              summary.errors.push({ repo, reason: "source_id_collision", servingPreviousSnapshot: false });
             }
-            break;
           }
-          if (cut <= 0) break;
-          cut = f.path.lastIndexOf("/", cut - 1);
+          stars.inspected += size;
+          await batch(sources);
         }
+        stars.inspectionLimitReached = stars.inspected < candidates.length;
       }
-      const before = next.size;
-      for (const record of await pool(
-        [...byDir],
-        async ([dir, { m, assets }]) => {
-          const body = await this.#blob(s.repo, m, MAX.manifest, auto);
-          let meta;
-          try {
-            meta = readMetadata(body, dir);
-          } catch (e) {
-            if (auto) { starred.skippedManifests++; return null; }
-            throw new Error(`${s.id}:${m.path}: ${e.message}`);
-          }
-          const source = { repo: s.repo, commit, path: m.path };
-          return {
-            meta: { id: `${s.id}/${meta.name}`, ...meta, source },
-            body,
-            assets,
-            publicOnly: auto,
-          };
-        },
-      )) {
-        if (!record) continue;
-        if (next.has(record.meta.id)) {
-          if (auto) { starred.skippedManifests++; continue; }
-          error(`Duplicate skill id in ${s.id}; choose narrower paths or separate source ids.`);
-        }
-        next.set(record.meta.id, record);
-      }
-      if (!auto || next.size > before) commits.push(`${s.id}:${commit}`);
-      if (auto && next.size > before) starred.repositories.push(s.repo);
     }
-    this.#records = next;
-    this.#version = digest(...commits.map(commit => `${commit}\n`));
-    return { skills: next.size, sources: commits.length, ...(starred ? { starred } : {}) };
+    this.#emptyCandidates = empty;
+    const previous = this.#snapshots;
+    Object.assign(summary, this.#publish(next));
+    if (this.#store) {
+      try { await this.#persist(next, previous, summary); }
+      catch { summary.errors.push({ reason: "cache_write_failed" }); }
+    }
+    summary.status = !summary.errors.length ? "ok" : next.size ? "partial" : "failed";
+    if (summary.status === "failed") throw Object.assign(new Error("Catalog unavailable."), { summary });
+    return summary;
   }
   refresh() {
     if (!this.#refreshing)
@@ -509,7 +465,7 @@ export class Catalog {
       error("Unknown or unsupported skill asset. Use the asset manifest.");
     const f = r.assets.get(path);
     return {
-      text: await this.#blob(r.meta.source.repo, f, MAX.asset, r.publicOnly),
+      text: await this.#index.blob(r.meta.source.repo, f, MAX.asset),
       path,
       source: { ...r.meta.source, path: f.path },
     };

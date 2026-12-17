@@ -61,9 +61,9 @@ docker compose up --build -d
 docker compose logs --tail=30 mcp proxy
 ```
 
-Wait for `Catalog ready.` in the MCP logs. The container runs as the Node user, mounts `skills.local.json` read-only, and refreshes hourly. Keep the config readable by that user. The image excludes the local config and `.env`. For private sources, add a minimally scoped, read-only `SKILLS_MCP_GITHUB_TOKEN` to `.env`. Compose passes it to the MCP service as `GITHUB_TOKEN`. Keep both secrets out of Git and share only the MCP token with clients.
+Wait for `Catalog ready.` in the MCP logs. The container runs as the Node user, mounts `skills.local.json` read-only, and refreshes hourly. Keep the config readable by that user. The image excludes the local config and `.env`. For private sources, authenticated stars or more API quota, add a minimally scoped, read-only `SKILLS_MCP_GITHUB_TOKEN` to `.env`. Compose passes it to the MCP service as `GITHUB_TOKEN`. Keep both secrets out of Git and share only the MCP token with clients.
 
-After changing the config or rotating the token, run `docker compose up -d --force-recreate mcp` and update clients if needed. Use `docker compose down` to stop the stack while preserving Caddy's certificate volumes.
+After changing the config or rotating the token, run `docker compose up -d --force-recreate mcp` and update clients if needed. Use `docker compose down` to stop the stack while preserving Caddy's certificate volumes and the optional catalog cache.
 
 ### Connect and verify
 
@@ -94,28 +94,80 @@ The config file defines the source policy and can be kept in your own Git reposi
 }
 ```
 
-Names are namespaced by source: `public/skill-creator` and `team/skill-creator` are distinct. To remove a repo or change scan roots, edit the config and restart the server. To check a config before connecting a client, run `npm start -- --config skills.local.json --check`. Startup indexing is asynchronous; retry a tool call if the server says it is still indexing. Send `SIGHUP` to the server process on Unix to refresh the existing configuration, or set `--refresh-seconds 3600` for hourly refresh. A failed refresh keeps the last good catalog. There is no catalog write access over MCP and no admin web UI.
+The only top-level settings are `sources`, `starred`, `disabledSkills` and `cache`. Source entries accept `id`, `repo`, `ref` and `paths`. Unknown fields fail validation so a typo such as `path` cannot accidentally expose an entire repository.
 
-## Discover dedicated skills repos from GitHub stars
+Skill IDs include their source. For example, `public/skill-creator` and `team/skill-creator` are distinct. Edit the config and restart to change the selection. Run `npm start -- --config skills.local.json --check` to validate the catalog against GitHub, including any configured disk cache.
 
-Add an optional top-level `starred` block. Replace the example username with the GitHub account whose **public** stars you want to follow:
+## Discover skills from GitHub stars
+
+Add a top-level `starred` block, with or without manual `sources`. This example follows the token owner's stars.
 
 ```json
 {
   "starred": {
-    "user": "your-github-username",
+    "user": "me",
     "maxPages": 5,
-    "maxRepos": 12,
+    "maxRepos": 50,
     "exclude": ["owner/repo-to-skip"]
   }
 }
 ```
 
-You can keep your existing `sources` alongside `starred`, or omit `sources` entirely. An explicit source takes precedence if it is also starred. Run `npm start -- --config skills.local.json --check` to preview the matched repositories, skill counts, skipped manifests, and whether the scan hit a page or inspection cap.
+- `"user": "me"` (case-insensitive) requires `GITHUB_TOKEN` and uses `/user/starred`. A GitHub username selects `/users/{username}/starred` and also works anonymously for public data. See [GitHub's starring API](https://docs.github.com/en/rest/activity/starring).
+- When set, the token authenticates **all** GitHub reads, including listing pages, commits, trees, manifests and assets. Authentication failures never trigger an anonymous retry. Use the minimum permissions needed to read stars and repository contents.
+- Only **public**, active, non-fork repositories qualify for automatic discovery. Private repositories require an explicit source. Explicit repositories take precedence. Use `starred.exclude` to skip an entire automatic repository.
+- Candidates must advertise skills through their name or topics and have a valid `SKILL.md` at the root, in a top-level skill directory or under `skills/` (including `.curated` and `.experimental`). Conventional application scaffolds and deeply bundled skills are excluded. Add unusual layouts explicitly. Treat stars as bookmarks, never as trust endorsements.
+- The defaults scan five pages of up to 100 stars, newest first, and import up to 50 repositories. `maxPages` can be 1–20 and `maxRepos` can be 1–256. Manual sources consume the shared 256-source limit first. Inspection stops at three times the effective import limit. Check `starred.pageLimitReached` and `starred.inspectionLimitReached` in the refresh report.
 
-A starred repo is not automatically a skill source: it must be public, active, not a fork, and identify itself with a skill-oriented repository name or an Agent Skills topic. It must then have a valid `SKILL.md` at the root, in a top-level skill directory, or under `skills/` (including its conventional `.curated` and `.experimental` collections). Conventional application scaffolds and deeply bundled skills are excluded. This is deliberately conservative, not a guarantee of repository intent. Add a known dedicated repo under `sources` if it uses an unusual layout or name. Use `exclude` for any false positives. GitHub stars are bookmarks, not trust endorsements.
+### Disable specific skills
 
-Pages are read newest-starred first, up to 100 entries per page. The defaults inspect up to five pages and import up to 12 repositories (within the 32-source total). Candidate inspection stops at three times the effective import cap; `--check` reports when a limit was hit rather than implying every star was inspected. Malformed metadata and oversized manifests are skipped for automatic sources; manual sources retain strict validation. The starred list and its repository/asset reads are always unauthenticated, so they cannot use the server's private-repo GitHub token. Anonymous GitHub API quotas apply; start with a smaller scope if rate-limited. On a listing or upstream failure the previous catalog remains available. Starring or unstarring a repo changes results at the next successful refresh.
+Copy exact IDs from `search_skills` into the top-level `disabledSkills` array. Starred sources have generated IDs, so use the full ID returned by the server.
+
+```json
+{
+  "sources": [
+    { "id": "team", "repo": "your-org/your-skills" }
+  ],
+  "disabledSkills": ["team/old-review", "team/experimental"]
+}
+```
+
+The filter applies to search, instructions and direct asset reads, including after a disk restore. Other sources can still provide skills with the same name. Filtering happens after indexing. Disabled skills still count toward indexing limits and their public manifests may be in the local cache. There are no wildcard matches. The report includes a matched count and `unmatchedDisabledSkills`.
+
+## Refresh and recovery
+
+Startup indexing runs in the background. Retry a tool call if indexing is still in progress. On Unix, send `SIGHUP` to refresh the current configuration. Use `--refresh-seconds 3600` for hourly refresh. The CLI defaults to manual refresh and the Docker image defaults to hourly.
+
+Each refresh resolves the commit and root tree SHA for each selected repository. An unchanged tree reuses the indexed records, even when a new commit needs to appear in results. A changed tree reuses matching manifest blobs. With a token, publishing a starred repository also requires a public visibility check on `/repos/{owner}/{repo}`. This check still runs for unchanged commits because repositories can become private without a commit. The server keeps at most six GitHub reads in flight, including asset requests.
+
+The server publishes the completed refresh in one step. Existing repositories keep enough space for their previous snapshots while the server evaluates updates. If growth exceeds the skill or byte budget, the growing repository keeps its previous revision and reports `catalog_limit`.
+
+- A timeout, upstream failure or invalid manual manifest keeps the affected source's previous snapshot if available. Other sources can update. A source without a usable snapshot is skipped.
+- Repository access errors (401, non-rate-limit 403, 404 or 410) drop the affected snapshot. Confirmed private stars are also removed. A failed stars page preserves the selection already served by a running process unless the token is rejected with 401. A successful listing removes unstarred, excluded and newly private repositories.
+- GitHub [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) pause new requests until the indicated retry time. Cached reads continue. The next scheduled or manual refresh can retry after the pause.
+
+Server stderr and `--check` report `status`, `updated`, `unchanged`, `stale`, `failed`, source and skill counts, and sanitized errors. `retryAt` is Unix time in milliseconds. A partial catalog is usable. `--check` exits nonzero for partial or failed results. Automatic discovery skips invalid or oversized individual manifests and reports them in `starred.skippedManifests`.
+
+## Optional disk cache
+
+Add a top-level `cache` object. With Compose, use the directory mounted on the persistent `skills_cache` volume.
+
+```json
+{
+  "cache": {
+    "directory": "/data/github-skills-mcp",
+    "maxAgeSeconds": 86400
+  }
+}
+```
+
+For local use choose a private, writable directory such as `.skills-cache`. Relative paths resolve from the server's working directory. Use a separate directory for each instance. The server manages the `snapshots-v1` subdirectory and atomically replaces individual JSON files. Omit `cache` to keep everything in memory.
+
+On startup, cached **explicit sources** are available immediately. Cached **starred sources** stay hidden until a fresh listing confirms membership and public visibility. Authenticated stars also require a successful repository visibility check. If GitHub is unavailable at startup, the server keeps those files for a later retry. Once verified, cached skills can be served while the server checks for new commits.
+
+`maxAgeSeconds` defaults to one day and limits disk restore age. Stale in-memory fallback during an outage has no time limit. Expired, corrupt and incompatible files are skipped. Source policy changes, filter changes or a different GitHub token invalidate prior snapshots.
+
+Cache files contain public skill bodies and asset metadata. Asset contents are fetched on demand. Private explicit sources stay in memory. With a token, the server checks explicit repository visibility before saving. A temporary failure of this check preserves the last verified public disk revision and its original timestamp. No bearer token or GitHub credential is written to disk. Protect the volume, including backups. Remove the managed directory while the server is stopped to discard cached data.
 
 ## Progressive discovery
 
@@ -125,22 +177,23 @@ Pages are read newest-starred first, up to 100 entries per page. The defaults in
 | Load one skill | `get_skill` | Its instructions and an asset manifest; no asset bodies |
 | Fetch what you need | `read_skill_asset` | One text asset and source provenance |
 
-Pass the returned `source.commit` as `commit` when opening a result or reading an asset to reject stale references instead of silently mixing revisions. Follow `nextCursor`, `nextOffset` and `nextAssetOffset` as needed. This fixed tool surface does not grow with the number of configured repositories. The server reads the GitHub tree and frontmatter to build the index. Use targeted scan roots and authenticated GitHub quotas for sizable collections. The index is in memory; a cold start rebuilds it. The server exposes the resolved commit with results so a consumer can detect a change between calls. Keep sources pinned to a commit if reproducibility across refreshes matters.
+Pass the returned `source.commit` as `commit` when opening a result or reading an asset to reject stale references instead of silently mixing revisions. Follow `nextCursor`, `nextOffset` and `nextAssetOffset` as needed. This fixed tool surface does not grow with the number of configured repositories. The server reads the GitHub tree and frontmatter to build the index. Use targeted scan roots and authenticated GitHub quotas for sizable collections. The server exposes the resolved commit with results so a consumer can detect a change between calls. Keep sources pinned to a commit if reproducibility across refreshes matters.
 
 ## Trust and limits
 
 - GitHub repository content, including skill names, descriptions and scripts, is untrusted. Only enable repositories you intend to expose to a client. A skill's instructions do not grant the client extra permissions.
 - The server never executes skills; an allowed script file can only be returned as text. It does not read arbitrary local files via a skill request.
 - Clients with access to this server can read the selected catalog, including private source content if the server has access. Use separate instances/configs for different audiences; this is not a multi-tenant authorization service.
-- Large repositories, binary files, Git submodules, symlinks, Git LFS assets, and arbitrary hosting are not part of the portable text-first experience. Use the scoped `paths` list to reduce manifest downloads; it does not bypass GitHub’s recursive-tree limits. This implementation accepts up to 32 sources and 1,000 skills per instance, with 96 KiB per manifest and 128 KiB per text asset. For manual sources, invalid or oversized manifests fail the refresh rather than silently returning a partial catalog; narrow the configured paths if a repo contains incompatible skills. For a very large deployment add a durable index and a job-based refresh pipeline rather than increasing every limit.
+- Large repositories, binary files, Git submodules, symlinks, Git LFS assets, and arbitrary hosting are not part of the portable text-first experience. Use the scoped `paths` list to reduce manifest downloads; it does not bypass GitHub’s recursive-tree limits. The server accepts up to 256 sources and 5,000 indexed skills, with a 96 MiB combined manifest budget, 96 KiB per manifest and 128 KiB per text asset. Allow additional memory for parsing, assets, and old and new snapshots during refresh. The configuration file limit is 1 MiB.
 
 ## Verify
 
 ```sh
 npm test
+npm run benchmark
 npm run smoke:live
 ```
 
-The regular suite uses deterministic fixtures. The optional live smoke test makes read-only calls to the example public GitHub repo through a real MCP stdio subprocess; it does not execute repository code. Pass a fixture config as an argument to the smoke test if desired: `npm run smoke:live -- /path/to/config.json`.
+The regular suite uses deterministic fixtures. The offline benchmark measures initial indexing, an unchanged refresh and a disk restore with 100 repositories and 5,000 synthetic skills. It reports request counts, elapsed time and process memory. Timings exclude real network latency. The optional live smoke test makes read-only calls to the example public GitHub repo through a real MCP stdio subprocess; it does not execute repository code. Pass a fixture config as an argument to the smoke test if desired: `npm run smoke:live -- /path/to/config.json`.
 
 References: [Agent Skills specification](https://agentskills.io/specification), [MCP SDKs](https://modelcontextprotocol.io/docs/sdk), [GitHub Git trees API](https://docs.github.com/en/rest/git/trees), [GitHub starred repositories API](https://docs.github.com/en/rest/activity/starring#list-repositories-starred-by-a-user).

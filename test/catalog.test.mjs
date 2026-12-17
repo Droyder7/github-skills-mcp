@@ -113,7 +113,9 @@ test('failed refresh keeps the last complete snapshot; a later refresh can repla
   await catalog.refresh();
   const v2='c'.repeat(40), tree2='d'.repeat(40);
   setSnapshot(v2,tree2,[],true);
-  await assert.rejects(async()=>catalog.refresh());
+  const summary=await catalog.refresh();
+  assert.equal(summary.status,'partial');
+  assert.equal(summary.stale,1);
   assert.equal((await catalog.get('demo/notes')).source.commit,revision);
   const replacement=safeBlob('skills/notes/references/layout.md','new template\n');
   setSnapshot(v2,tree2,entries.map(x=>x.path===replacement.path?replacement:x));
@@ -160,7 +162,9 @@ test('an ambiguous skill definition does not replace a good snapshot',async()=>{
   await catalog.refresh();
   const duplicate=safeBlob('skills/another/notes/SKILL.md','---\nname: notes\ndescription: Another definition\n---\ncontent\n');
   setSnapshot('e'.repeat(40),'f'.repeat(40),[...entries,duplicate]);
-  await assert.rejects(async()=>catalog.refresh());
+  const summary=await catalog.refresh();
+  assert.equal(summary.status,'partial');
+  assert.equal(summary.stale,1);
   assert.equal((await catalog.get('demo/notes')).source.commit,revision);
 });
 
@@ -173,4 +177,42 @@ test('a cursor belongs to one query and one catalog snapshot',async()=>{
   setSnapshot('c'.repeat(40),'d'.repeat(40),entries);
   await catalog.refresh();
   await assert.rejects(async()=>catalog.search({limit:1,cursor:page.nextCursor}));
+});
+
+test('commit and tree reuse skip tree and blob calls, update provenance and invalidate old cursors', async () => {
+  const { catalog, calls, setSnapshot, entries, tree, revision, safeBlob } = fixture();
+  await catalog.refresh();
+  const page = catalog.search({limit:1});
+  calls.length = 0;
+  assert.equal((await catalog.refresh()).unchanged, 1);
+  assert.ok(catalog.search({cursor:page.nextCursor}).items.length);
+  const next = 'c'.repeat(40);
+  setSnapshot(next, tree, entries);
+  assert.equal((await catalog.refresh()).updated, 1);
+  assert.deepEqual(calls.map(x => x.route), Array(2).fill('/repos/example/handbook/commits/main'));
+  assert.equal(catalog.get('demo/notes').source.commit,next);
+  assert.equal((await catalog.read('demo/notes','references/layout.md')).source.commit,next);
+  assert.throws(() => catalog.search({cursor:page.nextCursor}), /stale cursor/);
+  const replacement = safeBlob('skills/notes/SKILL.md','---\nname: notes\ndescription: New description\n---\nchanged');
+  calls.length = 0;
+  setSnapshot('e'.repeat(40), 'f'.repeat(40), [replacement, ...entries.slice(1)]);
+  await catalog.refresh();
+  assert.equal(calls.filter(c=>c.route.includes('/blobs/')).length, 1);
+  assert.equal(catalog.get('demo/notes').description,'New description');
+  assert.notEqual(catalog.get('demo/notes').source.commit,revision);
+});
+
+test('disabled skills are unavailable through discovery, direct reads and asset reads', async () => {
+  const {config, fetchImpl, calls}=fixture();
+  for (const invalid of ['demo/notes', ['bad'], ['*/*'], [null], ['demo/notes/asset']])
+    assert.throws(() => new Catalog({...config,disabledSkills:invalid}),/disabledSkills/);
+  const c=new Catalog({...config,disabledSkills:['demo/notes','demo/nonexistent']},{fetchImpl,token:''});
+  const summary=await c.refresh();
+  assert.equal(summary.disabledSkills,1);
+  assert.deepEqual(summary.unmatchedDisabledSkills,['demo/nonexistent']);
+  assert.deepEqual(c.search().items.map(s=>s.id), ['demo/summarize']);
+  const n=calls.length;
+  assert.throws(()=>c.get('demo/notes'),/Unknown skill/);
+  for(const path of ['SKILL.md','references/layout.md']) await assert.rejects(c.read('demo/notes',path),/Unknown skill/);
+  assert.equal(calls.length,n);
 });

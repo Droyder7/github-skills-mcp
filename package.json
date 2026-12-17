@@ -1,6 +1,6 @@
 {
   "name": "github-skills-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Read-only MCP catalog for agent skills stored in GitHub repositories",
@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/cli.mjs",
     "test": "node --test test/*.test.mjs",
+    "benchmark": "node test/benchmark.mjs",
     "smoke:live": "node test/live.mjs",
     "smoke:hosted": "node test/live.mjs --hosted"
   },

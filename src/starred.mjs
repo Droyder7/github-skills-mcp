@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 
+export const MAX_SOURCES = 256;
+
 export const repoName = (value) =>
   typeof value === 'string' &&
   value.length <= 150 &&
@@ -17,14 +19,14 @@ export function starredSettings(value) {
       Object.keys(value).some(key => !['user', 'maxPages', 'maxRepos', 'exclude'].includes(key))) {
     throw new Error('Expected a starred configuration object.');
   }
-  const { user, maxPages = 5, maxRepos = 12, exclude = [] } = value;
+  const { user, maxPages = 5, maxRepos = 50, exclude = [] } = value;
   if (typeof user !== 'string' || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(user) ||
       !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20 ||
-      !Number.isInteger(maxRepos) || maxRepos < 1 || maxRepos > 32 ||
+      !Number.isInteger(maxRepos) || maxRepos < 1 || maxRepos > MAX_SOURCES ||
       !Array.isArray(exclude) || exclude.length > 1000 || !exclude.every(repoName)) {
     throw new Error('Invalid starred user, limits or exclusions.');
   }
-  return { user, maxPages, maxRepos, exclude: new Set(exclude.map(repo => repo.toLowerCase())) };
+  return { user: user.toLowerCase(), maxPages, maxRepos, exclude: new Set(exclude.map(repo => repo.toLowerCase())) };
 }
 
 function advertisesSkills(row) {
@@ -48,8 +50,9 @@ export async function starredCandidates(config, explicit, request) {
   const seen = new Set(explicit.map(source => source.repo.toLowerCase()));
   const candidates = [];
   let listed = 0, hasNext = false;
+  const endpoint = config.user === 'me' ? '/user/starred' : `/users/${encodeURIComponent(config.user)}/starred`;
   for (let page = 1; page <= config.maxPages; page++) {
-    const path = `/users/${encodeURIComponent(config.user)}/starred?per_page=100&page=${page}&sort=created&direction=desc`;
+    const path = `${endpoint}?per_page=100&page=${page}&sort=created&direction=desc`;
     const result = await request(path);
     if (!Array.isArray(result.body) || result.body.length > 100) throw new Error('Invalid GitHub starred response.');
     hasNext = result.hasNext;

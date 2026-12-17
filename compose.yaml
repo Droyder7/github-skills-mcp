@@ -7,6 +7,7 @@ services:
       SKILLS_MCP_HTTP_TOKEN: ${SKILLS_MCP_HTTP_TOKEN:?Set a random bearer token}
       GITHUB_TOKEN: ${SKILLS_MCP_GITHUB_TOKEN:-}
     volumes:
+      - skills_cache:/data/github-skills-mcp
       - type: bind
         source: ./skills.local.json
         target: /config/skills.json
@@ -29,5 +30,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  skills_cache:
   caddy_data:
   caddy_config:
