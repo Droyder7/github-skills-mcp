@@ -3,6 +3,7 @@
     "user": "me",
     "maxPages": 20,
     "maxRepos": 64,
+    "maxProbes": 8,
     "exclude": []
   },
   "disabledSkills": []

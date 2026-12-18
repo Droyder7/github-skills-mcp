@@ -9,29 +9,30 @@ export const repoName = (value) =>
   !['.', '..'].includes(value.split('/')[1]);
 
 const topics = new Set([
-  'agent-skills', 'agentskills', 'ai-skills', 'claude-skills',
+  'skills', 'claude-code-skill', 'agent-skills', 'agentskills', 'ai-skills', 'claude-skills',
   'codex-skills', 'llm-skills', 'claude-code-skills', 'opencode-skills',
 ]);
 
 export function starredSettings(value) {
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).some(key => !['user', 'maxPages', 'maxRepos', 'exclude'].includes(key))) {
+      Object.keys(value).some(key => !['user', 'maxPages', 'maxRepos', 'maxProbes', 'exclude'].includes(key))) {
     throw new Error('Expected a starred configuration object.');
   }
-  const { user = 'me', maxPages = 20, maxRepos = 64, exclude = [] } = value;
+  const { user = 'me', maxPages = 20, maxRepos = 64, maxProbes = 8, exclude = [] } = value;
   if (typeof user !== 'string' || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(user) ||
       !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20 ||
       !Number.isInteger(maxRepos) || maxRepos < 1 || maxRepos > MAX_SOURCES ||
+      !Number.isInteger(maxProbes) || maxProbes < 0 || maxProbes > MAX_SOURCES ||
       !Array.isArray(exclude) || exclude.length > 1000 || !exclude.every(repoName)) {
     throw new Error('Invalid starred user, limits or exclusions.');
   }
-  return { user: user.toLowerCase(), maxPages, maxRepos, exclude: new Set(exclude.map(repo => repo.toLowerCase())) };
+  return { user: user.toLowerCase(), maxPages, maxRepos, maxProbes, exclude: new Set(exclude.map(repo => repo.toLowerCase())) };
 }
 
 function advertisesSkills(row) {
   const name = row.full_name.split('/')[1].toLowerCase();
-  if (/(?:^|[-_.])skills?(?:$|[-_.])/.test(name)) return true;
+  if (/(?:^|[-_.])(?:skills?|(?:claude|codex)[-_.]plugins?)(?:$|[-_.])/.test(name)) return true;
   return Array.isArray(row.topics) &&
     row.topics.some(topic => typeof topic === 'string' && topics.has(topic.toLowerCase()));
 }
@@ -64,27 +65,44 @@ export async function starredCandidates(config, explicit, request, privateRepos 
       if (row.private !== false ||
           (row.visibility !== undefined && row.visibility !== 'public') ||
           row.archived !== false || row.fork !== false || row.disabled === true) continue;
-      if (seen.has(key) || config.exclude.has(key) || !advertisesSkills(row)) continue;
+      if (seen.has(key) || config.exclude.has(key)) continue;
       seen.add(key);
-      candidates.push(row.full_name);
+      const stamp = typeof row.pushed_at === 'string' && typeof row.default_branch === 'string'
+        ? JSON.stringify([row.pushed_at, row.default_branch]) : null;
+      candidates.push({ repo: row.full_name, hinted: advertisesSkills(row), stamp });
     }
     if (!hasNext) break;
   }
-  return { candidates: candidates.filter(repo => !privateRepos.has(repo.toLowerCase())), listed, pageLimitReached: hasNext };
+  return { candidates: candidates.filter(({repo}) => !privateRepos.has(repo.toLowerCase())), listed, pageLimitReached: hasNext };
 }
 
-const slug = '[a-z0-9]+(?:-[a-z0-9]+)*';
-const skillPath = new RegExp(`^(?:skills/(?:(?:\\.curated|\\.experimental)/)?)?${slug}/SKILL\\.md$`);
+// Only negative results can skip a commit check. A push timestamp is a hint,
+// never evidence of a public revision. Bound its lifetime even if it never changes.
+const EMPTY_TTL = 24 * 60 * 60 * 1000;
 
-// A topic or a name alone is not enough. Ignore skills bundled below app paths
-// and conservatively reject a conventional application scaffold even if it
-// happens to have an ordinary skills/ directory.
-export function dedicatedManifests(entries, files) {
-  const roots = new Set(entries
-    .filter(entry => typeof entry?.path === 'string' && !entry.path.includes('/'))
-    .map(entry => entry.path));
-  const appRoot = ['src', 'app', 'apps', 'packages'].some(name => roots.has(name));
-  const appManifest = ['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'pom.xml', 'Gemfile', 'pubspec.yaml', 'composer.json'].some(name => roots.has(name));
-  if (appRoot && appManifest) return [];
-  return files.filter(file => file.path === 'SKILL.md' || skillPath.test(file.path));
+export function planInspections(candidates, known, history, maxProbes) {
+  const priority = [], probes = [];
+  const now = Date.now();
+  const retained = new Map();
+  let cachedEmpty = 0;
+  for (const candidate of candidates) {
+    const { repo, hinted, stamp } = candidate;
+    const prior = history.get(repo);
+    if (prior) retained.set(repo, prior);
+    if (known.has(repo.toLowerCase())) {
+      priority.push(candidate);
+    } else if (stamp && prior?.empty && prior.stamp === stamp && now - prior.empty.checkedAt < EMPTY_TTL) {
+      cachedEmpty++;
+    } else if (hinted) {
+      priority.push(candidate);
+    } else {
+      probes.push(candidate);
+    }
+  }
+  // Give unseen repos a turn even if an earlier probe timed out or lacked metadata.
+  probes.sort((a, b) => (history.get(a.repo)?.attempted ?? 0) - (history.get(b.repo)?.attempted ?? 0));
+  return {
+    queue: priority.concat(probes.slice(0, maxProbes)),
+    history: retained, cachedEmpty, priorityCount: priority.length,
+  };
 }

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
-import { dedicatedManifests } from "./starred.mjs";
 
 // Catalog operations read Git objects; no repository is cloned, checked out or run.
 export const MAX = Object.freeze({
@@ -29,7 +28,7 @@ export const normalPath = (s) =>
   s.split("/").every((x) => x && x !== "." && x !== "..");
 export const supportedAsset = (p) =>
   normalPath(p) &&
-  /^(references|scripts|assets)\//.test(p) &&
+  p !== "SKILL.md" && !p.endsWith("/SKILL.md") &&
   !p.split("/").some((s) => s.startsWith(".")) &&
   /\.(?:md|mdx|txt|rst|csv|tsv|json|jsonl|ya?ml|toml|ini|xml|html?|css|sql|py|js|jsx|mjs|cjs|ts|tsx|sh|bash|zsh|fish|ps1|rb|go|rs|java|kt|kts|lua|r|pl|php|c|cc|cpp|h|hpp|css|svg|jinja2?|j2|tmpl)$/i.test(
     p,
@@ -136,6 +135,8 @@ class BlobCache {
     }
   }
 }
+class InvalidText extends Error {}
+
 export class RepositoryIndex {
   #github;
   #cache = new BlobCache();
@@ -178,9 +179,9 @@ export class RepositoryIndex {
     try {
       text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     } catch {
-      error("Binary or invalid UTF-8 file.");
+      throw new InvalidText("Binary or invalid UTF-8 file.");
     }
-    if (text.includes("\0")) error("Binary or invalid UTF-8 file.");
+    if (text.includes("\0")) throw new InvalidText("Binary or invalid UTF-8 file.");
     this.#cache.set(key, text, b.size);
     return text;
   }
@@ -202,20 +203,26 @@ export class RepositoryIndex {
         data.tree.length > MAX.entries || (data.sha !== undefined && data.sha !== tree))
       error("Incomplete or inconsistent Git tree.");
     const files = data.tree.filter(f => immutableEntry(f) && inRoot(f.path, roots));
-    const manifests = (auto ? dedicatedManifests(data.tree, files) : files.filter(isManifest))
+    const manifests = files.filter(isManifest)
       .sort((a, b) => cmp(a.path, b.path));
     if (manifests.length > MAX.skills) error("Too many manifests.");
     const byDir = new Map();
-    let bytes = 0, skippedManifests = 0;
+    let bytes = 0;
+    const skips = { empty: 0, oversized: 0, invalid: 0, duplicate: 0 };
+    // Even a malformed or symlinked manifest separates a child from its parent.
+    const boundaries = new Set(data.tree
+      .filter(f => f?.type === "blob" && typeof f.path === "string" && isManifest(f))
+      .map(directory));
     for (const manifest of manifests) {
       const dir = directory(manifest);
       if (byDir.has(dir)) error("Duplicate skill path.");
-      if (manifest.size > MAX.manifest && auto) {
-        skippedManifests++;
+      if (!manifest.size || manifest.size > MAX.manifest) {
+        if (manifest.size) skips.oversized++;
+        else skips.empty++;
         continue;
       }
       bytes += manifest.size;
-      if (manifest.size > MAX.manifest || bytes > MAX.totalManifests) error("Manifest budget exceeded.");
+      if (bytes > MAX.totalManifests) error("Manifest budget exceeded.");
       byDir.set(dir, { manifest: descriptor(manifest), assets: [] });
     }
     // Assign assets before filtering so nested or disabled skills never leak files to a parent.
@@ -224,48 +231,55 @@ export class RepositoryIndex {
       let cut = file.path.lastIndexOf("/");
       for (;;) {
         const dir = cut === -1 ? "" : file.path.slice(0, cut);
-        const node = byDir.get(dir);
-        if (node) {
-          if (supportedAsset(relativePath(dir, file.path))) {
-            if (node.assets.length < MAX.assets) node.assets.push(descriptor(file));
-            else if (!auto) error("Too many assets in one skill.");
-          }
+        if (boundaries.has(dir)) {
+          const node = byDir.get(dir);
+          if (node && node.assets.length < MAX.assets && supportedAsset(relativePath(dir, file.path)))
+            node.assets.push(descriptor(file));
           break;
         }
         if (cut <= 0) break;
         cut = file.path.lastIndexOf("/", cut - 1);
       }
     }
-    const snapshot = { id, repo, auto, checkedAt, commit, tree, skippedManifests, bytes };
+    const snapshot = { id, repo, auto, checkedAt, commit, tree, skips };
     return { count: byDir.size, bytes, load: () => this.#index(snapshot, byDir, previous) };
   }
 
   async #index(snapshot, byDir, previous) {
-    const { auto, repo } = snapshot;
+    const { repo, skips } = snapshot;
     const bodies = new Map(previous?.records.map(r => [r.manifest.sha, r.body]));
-    const records = [], names = new Set();
+    const priorPaths = new Map(previous?.records.map(r => [r.meta.name, r.manifest.path]));
+    const selected = new Map();
     const indexed = await pool([...byDir], async ([dir, { manifest, assets }]) => {
-      const body = bodies.get(manifest.sha) ?? await this.blob(repo, manifest, MAX.manifest);
+      let body;
+      try {
+        body = bodies.get(manifest.sha) ?? await this.blob(repo, manifest, MAX.manifest);
+      } catch (err) {
+        if (err instanceof InvalidText) return null;
+        throw err;
+      }
       if (Buffer.byteLength(body) !== manifest.size) error("Invalid manifest size.");
       try {
         return { manifest, body, assets, meta: readMetadata(body, dir) };
-      } catch (err) {
-        if (!auto) throw err;
+      } catch {
         return null;
       }
     });
+    // Resolve duplicate names in path order. Keep an existing valid definition
+    // when a newly added path would otherwise take over its published ID.
     for (const record of indexed) {
-      if (!record || names.has(record.meta.name)) {
-        if (!auto) error("Duplicate skill id.");
-        snapshot.skippedManifests++;
-        continue;
-      }
-      names.add(record.meta.name);
-      records.push(record);
+      if (!record) { skips.invalid++; continue; }
+      const name = record.meta.name;
+      if (selected.has(name)) skips.duplicate++;
+      if (!selected.has(name) || priorPaths.get(name) === record.manifest.path) selected.set(name, record);
     }
-    if (auto && snapshot.skippedManifests && !records.length && previous?.records.length)
-      error("All previously indexed skills are malformed.");
-    return { ...snapshot, records };
+    const records = [...selected.values()];
+    const skippedManifests = Object.values(skips).reduce((sum, n) => sum + n, 0);
+    if (skippedManifests && !records.length && previous?.records.length)
+      throw Object.assign(new Error("All previously indexed skills are malformed."), {
+        code: "no_valid_manifests", skips, skippedManifests,
+      });
+    return { ...snapshot, records, skippedManifests, bytes: records.reduce((n, r) => n + r.manifest.size, 0) };
   }
 }
 
@@ -278,10 +292,13 @@ export const relativePath = (dir, path) => dir ? path.slice(dir.length + 1) : pa
 // before allowing a disk record to drive a public read or authenticated blob request.
 export function restoreSnapshot(snapshot, source) {
   const { id, repo, auto, commit, tree, records, checkedAt, skippedManifests } = snapshot;
+  const { empty, oversized, invalid, duplicate } = snapshot.skips ?? {};
+  const skips = { empty, oversized, invalid, duplicate };
   if (id !== source.id || repo !== source.repo || auto !== Boolean(source.auto) ||
       !sha(commit) || !sha(tree) || (sha(source.ref.toLowerCase()) && commit !== source.ref.toLowerCase()) ||
       !Array.isArray(records) || records.length > MAX.skills ||
-      !Number.isSafeInteger(skippedManifests) || skippedManifests < 0)
+      !Object.values(skips).every(n => Number.isSafeInteger(n) && n >= 0) ||
+      skippedManifests !== empty + oversized + invalid + duplicate || skippedManifests > MAX.skills)
     error("Invalid cached source.");
   const valid = (f, limit) => normalPath(f?.path) && inRoot(f.path, source.roots) &&
     sha(f.sha) && Number.isInteger(f.size) && f.size >= 0 && f.size <= limit;
@@ -303,5 +320,5 @@ export function restoreSnapshot(snapshot, source) {
           !supportedAsset(relativePath(dir, file.path))) error("Invalid cached asset.");
     }
   }
-  return { id, repo, auto, checkedAt, commit, tree, records, skippedManifests, bytes };
+  return { id, repo, auto, checkedAt, commit, tree, records, skips, skippedManifests, bytes };
 }

@@ -157,15 +157,16 @@ test('script resources are inert text and non-file Git tree entries are not expo
   assert.equal((await catalog.read('demo/notes','scripts/example.js')).text,'// Example source for reading only.\n');
 });
 
-test('an ambiguous skill definition does not replace a good snapshot',async()=>{
-  const {catalog,revision,tree,entries,setSnapshot,safeBlob}=fixture();
+test('a duplicate cannot take over an existing skill ID or block valid updates',async()=>{
+  const {catalog,entries,setSnapshot,safeBlob}=fixture();
   await catalog.refresh();
   const duplicate=safeBlob('skills/another/notes/SKILL.md','---\nname: notes\ndescription: Another definition\n---\ncontent\n');
   setSnapshot('e'.repeat(40),'f'.repeat(40),[...entries,duplicate]);
   const summary=await catalog.refresh();
-  assert.equal(summary.status,'partial');
-  assert.equal(summary.stale,1);
-  assert.equal((await catalog.get('demo/notes')).source.commit,revision);
+  assert.equal(summary.status,'ok');
+  assert.equal(summary.skippedManifests,1);
+  assert.equal(catalog.get('demo/notes').source.path,'skills/notes/SKILL.md');
+  assert.equal(catalog.get('demo/summarize').source.commit,'e'.repeat(40));
 });
 
 test('a cursor belongs to one query and one catalog snapshot',async()=>{
@@ -216,4 +217,33 @@ test('disabled skills are unavailable through discovery, direct reads and asset 
   assert.throws(()=>c.get('demo/notes'),/Unknown skill/);
   for(const path of ['SKILL.md','references/layout.md']) await assert.rejects(c.read('demo/notes',path),/Unknown skill/);
   assert.equal(calls.length,n);
+});
+
+test('root and custom assets respect hidden paths, extensions, limits and all nested skill boundaries',async()=>{
+  const {catalog,revision,tree,entries,setSnapshot,safeBlob}=fixture();
+  const file=(path,body='text')=>safeBlob('skills/notes/'+path,body);
+  setSnapshot(revision,tree,[...entries,file('eval.md'),file('templates/html/page.html'),
+    file('.hidden.md'),file('dir/.secret/info.md'),file('malware.exe'),file('large.txt','x'.repeat(131073)),
+    file('invalid/SKILL.md','bad'),file('invalid/data.md'),
+    file('empty/SKILL.md',''),file('empty/child.md'),
+    file('huge/SKILL.md','x'.repeat(100000)),file('huge/child.md'),
+    {...file('linked/SKILL.md'),mode:'120000'},file('linked/child.md'),
+    file('child/SKILL.md','---\nname: child\ndescription: child skill\n---\n'),file('child/sample.md')]);
+  assert.equal((await catalog.refresh()).skippedManifests,3);
+  assert.deepEqual(catalog.get('demo/notes').assets.map(a=>a.path),
+    ['eval.md','references/layout.md','templates/html/page.html']);
+  assert.equal((await catalog.read('demo/child','sample.md')).text,'text');
+  await assert.rejects(catalog.read('demo/notes','child/sample.md'));
+});
+
+test('all malformed replacements preserve the last good snapshot but a real deletion clears it', async()=>{
+  const {catalog,revision,setSnapshot,safeBlob}=fixture();
+  await catalog.refresh();
+  setSnapshot('c'.repeat(40),'d'.repeat(40),[safeBlob('skills/notes/SKILL.md','')]);
+  const summary=await catalog.refresh();
+  assert.equal(summary.errors[0].reason,'no_valid_manifests');
+  assert.equal(summary.skippedManifests,1);
+  assert.equal(catalog.get('demo/notes').source.commit,revision);
+  setSnapshot('e'.repeat(40),'f'.repeat(40),[]);
+  assert.equal((await catalog.refresh()).skills,0);
 });

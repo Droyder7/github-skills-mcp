@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { autoSource, MAX_SOURCES, repoName, starredCandidates, starredSettings } from "./starred.mjs";
+import { autoSource, MAX_SOURCES, planInspections, repoName, starredCandidates, starredSettings } from "./starred.mjs";
 import { GitHubClient } from "./github.mjs";
 import { cacheSettings, SnapshotStore } from "./cache.mjs";
 import { MAX, directory, relativePath, normalPath, RepositoryIndex, restoreSnapshot, slug, supportedAsset } from "./repository.mjs";
@@ -91,7 +91,7 @@ export class Catalog {
   #pendingStars = new Map();
   #maxCacheAge;
   #snapshots = new Map();
-  #emptyCandidates = new Map();
+  #starHistory = new Map();
   #records = new Map();
   #disabledCount = 0;
   #unmatched;
@@ -112,8 +112,8 @@ export class Catalog {
     this.#index = new RepositoryIndex(this.#github);
     const cache = cacheSettings(config.cache);
     if (cache) {
-      // Snapshots contain all records. Retain the v1 unfiltered key across filter changes.
-      const fingerprint = digest(JSON.stringify([this.#sources, config.starred, []]), token || "");
+      // Older indexes omitted nested stars and nonstandard asset paths.
+      const fingerprint = digest(JSON.stringify([this.#sources, config.starred, "recursive-v2"]), token || "");
       this.#maxCacheAge = cache.maxAgeSeconds * 1000;
       this.#store = new SnapshotStore({ ...cache, directory: join(cache.directory, "snapshots-v1") }, fingerprint);
     }
@@ -193,7 +193,7 @@ export class Catalog {
   // can confirm that an automatic source is still selected for this account.
   async #activateStars(listing, limit, checksById) {
     if (listing.err) return;
-    const selected = new Set(listing.candidates.slice(0, limit * 3).map(name => name.toLowerCase()));
+    const selected = new Set(listing.queue.slice(0, limit * 3).map(({repo}) => repo.toLowerCase()));
     const entries = [...this.#pendingStars.values()].filter(entry =>
       selected.has(entry.repo.toLowerCase()) && Date.now() - entry.checkedAt <= this.#maxCacheAge);
     const checks = await Promise.allSettled(entries.map(entry => this.#requirePublic(entry.repo)));
@@ -295,16 +295,20 @@ export class Catalog {
   async #build() {
     // A later page can fail after an earlier one confirmed a visibility change.
     const privateRepos = new Set();
+    const previousScans = this.#starHistory;
+    const known = new Set([...this.#snapshots.values(), ...this.#pendingStars.values()]
+      .filter(entry => entry.auto).map(entry => entry.repo.toLowerCase()));
     const listing = this.#starred && starredCandidates(this.#starred, this.#sources,
-      path => this.#github.request(path, 2 * 1024 * 1024), privateRepos).catch(err => ({ err }));
+      path => this.#github.request(path, 2 * 1024 * 1024), privateRepos)
+      .then(result => ({ ...result, ...planInspections(result.candidates, known, previousScans, this.#starred.maxProbes) }))
+      .catch(err => ({ err }));
     const limit = Math.min(this.#starred?.maxRepos ?? 0, MAX_SOURCES - this.#sources.length);
     const checksById = new Map();
     const pendingBefore = new Map(this.#pendingStars);
     if (this.#pendingStars.size) await this.#activateStars(await listing, limit, checksById);
     const next = new Map(), ids = new Set(this.#sources.map(s => s.id));
     const revoked = new Set(), privateStars = new Set();
-    const empty = new Map();
-    const summary = { updated: 0, unchanged: 0, stale: 0, failed: 0, errors: [] };
+    const summary = { updated: 0, unchanged: 0, stale: 0, failed: 0, skippedManifests: 0, manifestWarnings: [], errors: [] };
     let count = 0, bytes = 0;
     // Each previous snapshot owns its space until it is replaced or removed.
     // A growing source cannot evict another source's fallback, even across batches.
@@ -320,6 +324,12 @@ export class Catalog {
         bytes -= previous.bytes;
       }
       let { entry, err } = result;
+      const skipped = err?.skippedManifests ?? entry?.skippedManifests ?? 0;
+      if (skipped) {
+        summary.skippedManifests += skipped;
+        summary.manifestWarnings.push({ repo: source.repo, skipped, reasons: (err ?? entry).skips });
+        if (source.auto) summary.starred.skippedManifests += skipped;
+      }
       if (err) {
         if (accessDenied(err)) {
           if (!source.auto) revoked.add(source.id);
@@ -329,12 +339,9 @@ export class Catalog {
         if (!entry) { summary.failed++; return; }
         summary.stale++;
       } else {
-        if (source.auto) {
-          summary.starred.skippedManifests += entry.skippedManifests;
-          if (!entry.records.length) {
-            empty.set(source.id, entry);
-            return;
-          }
+        if (source.auto && !entry.records.length) {
+          this.#starHistory.get(source.repo).empty = entry;
+          return;
         }
         if (previous?.commit === entry.commit) summary.unchanged++;
         else summary.updated++;
@@ -348,7 +355,7 @@ export class Catalog {
     // starting expensive downloads, then release unused space when a source fails.
     const batch = async sources => {
       const plans = await Promise.allSettled(sources.map(s =>
-        this.#index.prepare(s, this.#snapshots.get(s.id) ?? this.#emptyCandidates.get(s.id))));
+        this.#index.prepare(s, this.#snapshots.get(s.id) ?? (s.auto ? previousScans.get(s.repo)?.empty : undefined))));
       let pending = [], reservedCount = 0, reservedBytes = 0;
       const flush = async () => {
         const results = await Promise.allSettled(pending.map(job => this.#load(job, checksById.get(job.source.id)?.commit)));
@@ -382,8 +389,8 @@ export class Catalog {
       await batch(this.#sources.slice(i, i + MAX.concurrency));
 
     if (listing) {
-      const { candidates = [], listed = 0, pageLimitReached = false, err } = await listing;
-      const stars = summary.starred = { listed, candidates: candidates.length, inspected: 0,
+      const { candidates = [], queue, history, priorityCount, cachedEmpty = 0, listed = 0, pageLimitReached = false, err } = await listing;
+      const stars = summary.starred = { listed, candidates: candidates.length, inspected: 0, probes: 0, cachedEmpty,
         repositories: [], skippedManifests: 0, pageLimitReached, inspectionLimitReached: false };
       if (privateRepos.size) {
         for (const old of [...this.#snapshots.values(), ...pendingBefore.values()]) {
@@ -402,11 +409,13 @@ export class Catalog {
         }
         summary.errors.push(failure("starred", err, stars.repositories.length > 0));
       } else {
-        const inspect = Math.min(candidates.length, limit * 3);
+        this.#starHistory = history;
+        const inspect = Math.min(queue.length, limit * 3);
         while (stars.inspected < inspect && stars.repositories.length < limit) {
           const size = Math.min(MAX.concurrency, limit - stars.repositories.length, inspect - stars.inspected);
           const sources = [];
-          for (const repo of candidates.slice(stars.inspected, stars.inspected + size)) {
+          for (const {repo, stamp} of queue.slice(stars.inspected, stars.inspected + size)) {
+            history.set(repo, { attempted: Date.now(), stamp });
             try {
               const source = autoSource(repo, ids);
               ids.add(source.id);
@@ -423,7 +432,8 @@ export class Catalog {
           stars.inspected += size;
           await batch(sources);
         }
-        stars.inspectionLimitReached = stars.inspected < candidates.length;
+        stars.probes = Math.max(0, stars.inspected - priorityCount);
+        stars.inspectionLimitReached = stars.inspected + cachedEmpty < candidates.length;
       }
     }
     // Do not publish an unsuccessful build or replace the disk index. A later
@@ -441,7 +451,6 @@ export class Catalog {
     // Commit a usable update only after removing revoked manual caches. These
     // files can be served immediately at startup, before any visibility probes.
     for (const id of revoked) await this.#evict(id, summary);
-    this.#emptyCandidates = empty;
     const previous = this.#snapshots;
     Object.assign(summary, this.#publish(next));
     if (this.#store) {

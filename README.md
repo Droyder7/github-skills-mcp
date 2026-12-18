@@ -98,6 +98,22 @@ The only top-level settings are `sources`, `starred`, `disabledSkills` and `cach
 
 Skill IDs include their source. For example, `public/skill-creator` and `team/skill-creator` are distinct. Edit the config and restart to change the selection. Run `npm start -- --config skills.local.json --check` to validate the catalog against GitHub, including any configured disk cache.
 
+### Nested skills and supporting files
+
+Manual and starred sources use the same recursive search for exact `SKILL.md` filenames. This includes skills at the repository root, in `<name>/`, `skills/`, `.agents/skills/`, `.claude/skills/`, and inside plugins or applications. Each manifest needs a valid name and description. Below the repository root, the name must match the containing directory.
+
+To import just Playground from Anthropic's plugin collection, add this object to `sources`.
+
+```json
+{
+  "id": "anthropic-plugins",
+  "repo": "anthropics/claude-plugins-official",
+  "paths": ["plugins/playground"]
+}
+```
+
+`get_skill` lists up to 256 supported text files per skill. Files may sit beside the manifest or under any non-hidden subdirectory, including `templates/`. The nearest manifest owns a file, even if that manifest is skipped or disabled. A repository-root skill can therefore expose supported files across the repository. Review the source before sharing it, especially for private repositories. File extensions, path checks and byte limits still apply. The server fetches file contents only on demand.
+
 ## Discover skills from GitHub stars
 
 Add a top-level `starred` block, with or without manual `sources`. The [starred example](skills.starred.example.json) follows the token owner's stars.
@@ -108,6 +124,7 @@ Add a top-level `starred` block, with or without manual `sources`. The [starred 
     "user": "me",
     "maxPages": 20,
     "maxRepos": 64,
+    "maxProbes": 8,
     "exclude": ["owner/repo-to-skip"]
   }
 }
@@ -116,8 +133,11 @@ Add a top-level `starred` block, with or without manual `sources`. The [starred 
 - `"user": "me"` (case-insensitive) requires `GITHUB_TOKEN` and uses `/user/starred`. Omitting `user` defaults to `"me"`. A GitHub username selects `/users/{username}/starred` and also works anonymously for public data. See [GitHub's starring API](https://docs.github.com/en/rest/activity/starring).
 - When set, the token authenticates **all** GitHub reads, including listing pages, commits, trees, manifests and assets. Authentication failures never trigger an anonymous retry. Use the minimum permissions needed to read stars and repository contents.
 - Only **public**, active, non-fork repositories qualify for automatic discovery. Private repositories require an explicit source. Explicit repositories take precedence. Use `starred.exclude` to skip an entire automatic repository.
-- Candidates must advertise skills through their name or topics and have a valid `SKILL.md` at the root, in a top-level skill directory or under `skills/` (including `.curated` and `.experimental`). Conventional application scaffolds and deeply bundled skills are excluded. Add unusual layouts explicitly. Treat stars as bookmarks, never as trust endorsements.
-- The defaults scan up to 20 pages of 100 stars each, newest first, and import up to 64 repositories. `maxPages` can be 1–20 and `maxRepos` can be 1–256. Manual sources consume the shared 256-source limit first. Inspection stops at three times the effective import limit. Check `starred.pageLimitReached` and `starred.inspectionLimitReached` in the refresh report.
+- Previously imported repositories and those with skill-related names or topics, including Claude and Codex plugin repository names, get priority, newest stars first. Other eligible repositories get a turn as space allows. Discovery can include bundled skills, examples and test fixtures. Treat stars as bookmarks, never as trust endorsements.
+- The defaults list up to 20 pages of 100 stars each and import up to 64 repositories. `maxPages` accepts 1–20 and `maxRepos` accepts 1–256. Manual sources consume the shared 256-source limit first. Inspection stops when all import slots fill or after three times the effective import limit. Add an explicit source for guaranteed selection.
+- `maxProbes` limits additional repositories without a name or topic hint per refresh (0–256, default 8). Set it to 0 to disable these probes. Unseen repositories go first, then the least recently checked. Restarting resets this rotation. A fresh probe costs one commit lookup and one recursive tree request, plus downloads for any nonempty, size-eligible manifests. Authenticated imports also require a visibility check. The total API call count depends on what each repository contains.
+- The server remembers empty results in memory for up to 24 hours while the [star listing](https://docs.github.com/en/rest/activity/starring) reports the same push time and default branch. Missing metadata disables this shortcut. Imported skills still get commit and visibility checks.
+- Check `starred.probes` and `starred.cachedEmpty` for probe and reuse counts. `starred.pageLimitReached` and `starred.inspectionLimitReached` indicate incomplete coverage.
 
 ### Disable specific skills
 
@@ -146,12 +166,12 @@ Each refresh resolves the commit and root tree SHA for each selected repository.
 
 The server publishes the completed refresh in one step. Existing repositories keep enough space for their previous snapshots while the server evaluates updates. If growth exceeds the skill or byte budget, the growing repository keeps its previous revision and reports `catalog_limit`.
 
-- A timeout, upstream failure or invalid manual manifest keeps the affected source's previous snapshot if available. Other sources can update. A source without a usable snapshot is skipped.
+- A timeout, upstream failure or update with only invalid manifests keeps the affected source's previous snapshot if available. Other sources can update. A source without a usable snapshot is skipped.
 - If errors leave no usable sources, the refresh reports `failed` and keeps the last catalog and disk snapshots. Cached stars awaiting verification remain hidden and can be retried. A successful empty listing still clears the previous selection. A confirmed private star is always withdrawn.
 - When a partial refresh drops a manual source after a 401, 404, 410 or explicit permission denial, the server removes its cached file before publishing the update. An ambiguous 403 keeps the last good snapshot. A 403 indicating abuse detection or secondary throttling triggers the shared cooldown.
 - GitHub [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) pause new requests until the indicated retry time. Cached reads continue. The next scheduled or manual refresh can retry after the pause.
 
-Server stderr and `--check` report `status`, `updated`, `unchanged`, `stale`, `failed`, source and skill counts, and sanitized errors. `retryAt` is Unix time in milliseconds. A partial catalog is usable. `--check` exits nonzero for partial or failed results. Automatic discovery skips invalid or oversized individual manifests and reports them in `starred.skippedManifests`.
+Server stderr and `--check` report `status`, `updated`, `unchanged`, `stale`, `failed`, source and skill counts, and sanitized errors. `retryAt` is Unix time in milliseconds. A partial catalog is usable. `--check` exits nonzero for partial or failed results. Both source types skip empty, oversized, invalid and duplicate manifests individually. See `skippedManifests` for the total, `manifestWarnings` for counts by repository and reason, and `starred.skippedManifests` for the automatic subset. Warnings alone allow a successful check. For duplicate names within one source, the previous valid path wins when available. Otherwise the first valid path in lexical order wins. Use separate source IDs and scoped paths to expose both.
 
 ## Optional disk cache
 

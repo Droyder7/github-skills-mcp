@@ -5,6 +5,7 @@ import {mkdtemp, readdir, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import { Catalog } from '../src/catalog.mjs';
+import { planInspections } from '../src/starred.mjs';
 
 const origin='https://api.github.com';
 const route = page => `/users/example-user/starred?per_page=100&page=${page}&sort=created&direction=desc`;
@@ -50,13 +51,14 @@ function fixture() {
   return { reply,pages,repo,calls,catalog };
 }
 
-test('starred discovery paginates locally and imports only dedicated public skill repos', async () => {
+test('starred discovery paginates and finds skills in public apps and nested directories', async () => {
   const f=fixture();
   f.pages([
     row('some/normal-app'), row('some/skills-app'), row('some/private-skills',{private:true}),
     row('some/fork-skills',{fork:true}), row('some/archived-skills',{archived:true}),
     row('some/skip-skills'), row('some/bundled-skills'),
   ], [row('acme/cabinet',{topics:['agent-skills']}), row('someone/other-skills')]);
+  f.repo('some/normal-app',[['.agents/skills/clone/SKILL.md',manifest('clone')]]);
   f.repo('some/skills-app',[dir('app'), ['package.json','{}'], ['skills/read/SKILL.md',manifest('read')]]);
   f.repo('some/bundled-skills',[['.claude/skills/extra/SKILL.md',manifest('extra')]]);
   const commit=f.repo('acme/cabinet',[
@@ -69,16 +71,17 @@ test('starred discovery paginates locally and imports only dedicated public skil
   const catalog=f.catalog({exclude:['SOME/SKIP-SKILLS']});
   const summary=await catalog.refresh();
   assert.deepEqual(summary.starred,{
-    listed:9, candidates:4, inspected:4, repositories:['acme/cabinet','someone/other-skills'],
+    listed:9, candidates:5, inspected:5, probes:1, cachedEmpty:0,
+    repositories:['some/skills-app','some/bundled-skills','acme/cabinet','someone/other-skills','some/normal-app'],
     skippedManifests:2, pageLimitReached:false, inspectionLimitReached:false,
   });
   const items=catalog.search().items;
-  assert.deepEqual(items.map(x=>x.name).sort(), ['labels','notes']);
+  assert.deepEqual(items.map(x=>x.name).sort(), ['clone','extra','labels','notes','read']);
   const note=items.find(x=>x.name==='notes');
   assert.match(note.id,/^star-acme-cabinet-[a-z0-9]+\/notes$/);
   assert.equal(note.source.commit,commit);
   assert.equal((await catalog.read(note.id,'references/layout.md')).text,'Useful layout');
-  for(const bad of ['normal-app','private-skills','fork-skills','archived-skills','skip-skills']) {
+  for(const bad of ['private-skills','fork-skills','archived-skills','skip-skills']) {
     assert.equal(f.calls.some(x=>x.path.startsWith('/repos/some/'+bad+'/')),false);
   }
   assert.ok(f.calls.every(call=>call.authorization==='Bearer fixture-token'));
@@ -121,7 +124,7 @@ test('starred config rejects untrusted URL-shaped names and unbounded settings',
   const f=fixture();
   for (const opts of [
     {user:'https://github.com/example'}, {user:'a/b'}, {maxPages:21},
-    {maxRepos:0}, {exclude:['https://invalid.example/skills']}, {private:true},
+    {maxRepos:0}, {maxProbes:-1}, {maxProbes:257}, {maxProbes:1.5}, {exclude:['https://invalid.example/skills']}, {private:true},
   ]) assert.throws(()=>f.catalog(opts), /starred/);
 });
 
@@ -133,7 +136,7 @@ test('the existing MCP tools discover and open an automatically imported skill',
   f.pages([row('acme/team-skills')]);
   const commit=f.repo('acme/team-skills',[
     ['skills/notes/SKILL.md',manifest('notes')],
-    ['skills/notes/references/layout.md','Layout from starred repo.'],
+    ['skills/notes/templates/layout.md','Layout from starred repo.'],
   ]);
   const catalog=f.catalog();
   await catalog.refresh();
@@ -151,6 +154,7 @@ test('the existing MCP tools discover and open an automatically imported skill',
     const detail=await client.callTool({name:'get_skill',arguments:{id:note.id,commit}});
     assert.match(detail.structuredContent.instructions,/# notes/);
     const path=detail.structuredContent.assets[0].path;
+    assert.equal(path,'templates/layout.md');
     const read=await client.callTool({name:'read_skill_asset',arguments:{id:note.id,path,commit}});
     assert.equal(read.structuredContent.text,'Layout from starred repo.');
   } finally {
@@ -175,6 +179,7 @@ test('me uses the authenticated user endpoint and never imports private stars', 
 test('default authenticated discovery reaches 62 skill repos at the end of 1,845 stars', async () => {
   const f=fixture();
   const rows=Array.from({length:1845},(_,i)=>row(i<1783?'other/app-'+i:'acme/skills-'+i));
+  for (const item of rows.slice(0,8)) f.repo(item.full_name,[]);
   for (const item of rows.slice(1783)) f.repo(item.full_name,[['SKILL.md',manifest('notes')]]);
   for (let offset=0;offset<rows.length;offset+=100) {
     const path=route(1+offset/100).replace('/users/example-user/', '/user/');
@@ -186,7 +191,10 @@ test('default authenticated discovery reaches 62 skill repos at the end of 1,845
   assert.equal(report.status,'ok');
   assert.equal(report.starred.listed,1845);
   assert.equal(report.starred.pageLimitReached,false);
-  assert.equal(report.starred.inspectionLimitReached,false);
+  assert.equal(report.starred.inspectionLimitReached,true);
+  assert.equal(report.starred.probes,8);
+  assert.equal(report.starred.inspected,70);
+  assert.equal(f.calls.filter(c=>c.path.startsWith('/repos/other/')).length,16);
   assert.equal(report.skills,62);
   assert.equal(f.calls.filter(c=>c.path.startsWith('/user/starred?')).length,19);
   assert.ok(f.calls.every(c=>c.authorization==='Bearer fixture-token'));
@@ -258,7 +266,7 @@ test('a broken starred page does not prevent explicit updates, and listing failu
 test('unchanged starred candidates skip recursive trees even when no manifest qualified', async () => {
   const f=fixture();
   f.pages([row('acme/bundled-skills'),row('acme/team-skills')]);
-  f.repo('acme/bundled-skills',[['.claude/skills/extra/SKILL.md',manifest('extra')]]);
+  f.repo('acme/bundled-skills',[['README.md','no skills here']]);
   f.repo('acme/team-skills',[['skills/notes/SKILL.md',manifest('notes')]]);
   const catalog=f.catalog();
   await catalog.refresh();
@@ -278,7 +286,8 @@ test('starred disk restore preserves asset provenance and drops newly private re
   f.pages([row(repo)]);
   const commit=f.repo(repo,[
     ['skills/notes/SKILL.md',manifest('notes')],
-    ['skills/notes/references/layout.md','layout'],
+    ['skills/notes/templates/layout.md','layout'],
+    ['SKILL.md',''],
   ]);
   const create=()=>f.catalog({}, [], 'fixture-token', {cache:{directory}});
   const first=create();
@@ -289,10 +298,12 @@ test('starred disk restore preserves asset provenance and drops newly private re
   assert.equal(await warm.restore(),undefined);
   assert.deepEqual(warm.search().items,[]);
   assert.equal(f.calls.length,0);
-  assert.equal((await warm.refresh()).unchanged,1);
+  const report=await warm.refresh();
+  assert.equal(report.unchanged,1);
+  assert.equal(report.manifestWarnings[0].reasons.empty,1);
   assert.ok(!f.calls.some(c=>c.path.includes('/git/')));
   f.calls.length=0;
-  const read=await warm.read(id,'references/layout.md');
+  const read=await warm.read(id,'templates/layout.md');
   assert.equal(read.text,'layout');
   assert.equal(read.source.commit,commit);
   assert.equal(f.calls.length,1);
@@ -475,4 +486,90 @@ test('verified cached stars are readable before commit lookup finishes', async t
     assert.equal(warm.search().items[0].source.commit,sha);
   } finally { resume.resolve(); }
   assert.equal((await refresh).stale,1);
+});
+
+test('manual and starred discovery expose the same skills and assets in mixed layouts', async () => {
+  const f=fixture(), repo='example/collection';
+  const layouts=['.agents/skills/clone','.claude/skills/notes','plugins/demo/skills/playground',
+    'skills/.experimental/trial','skills/regular','toplevel','nested/arbitrary/other'];
+  f.pages([row(repo)]);
+  f.repo(repo,[
+    ['SKILL.md',''], ['broken/SKILL.md','bad yaml'], ['big/SKILL.md','x'.repeat(100000)],
+    ['binary/SKILL.md',Buffer.from([255])], ['src/app.js','ignored'], ['package.json','{}'],
+    ...layouts.map(dir=>[dir+'/SKILL.md',manifest(dir.split('/').at(-1))]),
+    ['plugins/demo/skills/playground/templates/design.md','read me'],
+    ['skills/regular/schema.example.json','{}'], ['skills/regular/agents/openai.yaml','key: value'],
+  ]);
+  const manual=f.catalog({},[{id:'manual',repo}]), starred=f.catalog();
+  const collect=async catalog=>{
+    const report=await catalog.refresh();
+    assert.equal(report.status,'ok');
+    assert.equal(report.skills,layouts.length);
+    assert.equal(report.skippedManifests,4);
+    assert.deepEqual(report.manifestWarnings,[{repo,skipped:4,reasons:{empty:1,oversized:1,invalid:2,duplicate:0}}]);
+    const results=[];
+    for(const item of catalog.search().items) {
+      const {source,assets}=catalog.get(item.id);
+      results.push([source,assets]);
+      if(item.name==='playground')
+        assert.equal((await catalog.read(item.id,'templates/design.md')).text,'read me');
+      if(item.name==='regular')
+        assert.deepEqual(assets.map(a=>a.path),['agents/openai.yaml','schema.example.json']);
+    }
+    return results;
+  };
+  assert.deepEqual(await collect(manual),await collect(starred));
+});
+
+test('limited probes advance across stars, reuse negative results, and recheck changes', async () => {
+  const f=fixture();
+  const first='acme/one',second='acme/two',third='acme/three';
+  const metadata={default_branch:'main',pushed_at:'2026-01-01T00:00:00Z'};
+  const rows=[first,second,third].map(repo=>row(repo,metadata));
+  f.pages(rows);
+  f.repo(first,[]);
+  f.repo(second,[['skills/notes/SKILL.md',manifest('notes')]]);
+  f.repo(third,[]);
+  const c=f.catalog({maxProbes:1});
+  assert.equal((await c.refresh()).skills,0);
+  assert.equal((await c.refresh()).skills,1);
+  const thirdScan=await c.refresh();
+  assert.equal(thirdScan.starred.probes,1);
+  assert.equal(thirdScan.starred.cachedEmpty,1);
+  assert.equal(thirdScan.starred.inspectionLimitReached,false);
+  f.calls.length=0;
+  const warm=await c.refresh();
+  assert.equal(warm.starred.cachedEmpty,2);
+  assert.equal(warm.starred.probes,0);
+  assert.deepEqual(f.calls.map(c=>c.path),[route(1),'/repos/acme/two/commits/HEAD','/repos/acme/two']);
+  for(const change of [{default_branch:'new'},{pushed_at:'2026-02-01T00:00:00Z'}]) {
+    Object.assign(rows[0],change);
+    assert.equal((await c.refresh()).starred.probes,1);
+  }
+  f.pages([rows[1]]);
+  await c.refresh();
+  f.pages(rows);
+  assert.equal((await c.refresh()).starred.cachedEmpty,0);
+});
+
+test('a zero probe budget still scans likely repositories and a failed probe cannot block others',async()=>{
+  const f=fixture();
+  f.pages([row('acme/broken'),row('acme/unlabelled'),row('acme/claude-plugins-official')]);
+  f.repo('acme/claude-plugins-official',[['plugins/demo/skills/hinted/SKILL.md',manifest('hinted')]]);
+  f.repo('acme/unlabelled',[['SKILL.md',manifest('found')]]);
+  assert.equal((await f.catalog({maxProbes:0}).refresh()).skills,1);
+  assert.ok(!f.calls.some(c=>c.path.includes('broken')||c.path.includes('unlabelled')));
+  const c=f.catalog({maxProbes:1});
+  assert.equal((await c.refresh()).failed,1);
+  assert.equal((await c.refresh()).skills,2);
+});
+
+test('stale negative results expire even without a reported push',()=>{
+  const repo='acme/example',stamp='same';
+  const empty={checkedAt:Date.now()-24*60*60*1000};
+  const history=new Map([[repo,{stamp,empty}]]);
+  const candidate={repo,stamp,hinted:false};
+  const plan=planInspections([candidate],new Set(),history,1);
+  assert.deepEqual(plan.queue,[candidate]);
+  assert.equal(plan.cachedEmpty,0);
 });
